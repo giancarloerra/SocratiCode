@@ -1103,6 +1103,8 @@ Pass `includeLinked: true` to `codebase_search`:
 
 > Search for "authentication middleware" with includeLinked: true
 
+Linked search returns results from multiple independently indexed projects. For dependency or call-graph analysis, set `projectPath` to the checkout that contains the result. See the [multi-repository guide](docs/guides/multi-repository.md) for a worked example.
+
 Results are ranked by **cosine similarity** against the query, not by each hit's position within its own project. A rank only means something inside the list it came from, so ranking on it let the top hit of a small project outrank a far stronger hit from a large one, and capped every cross-project score at `1/61 ≈ 0.016` — below the `SEARCH_MIN_SCORE` default of `0.10`, which then discarded everything. Cosine is an absolute measure against the same query vector, so it is comparable across projects and lands on the same scale the threshold expects. Single-project search is unaffected and still uses Qdrant's server-side RRF.
 
 If a cosine cannot be computed for **every** hit, ranking falls back to the previous rank fusion for that whole query rather than mixing two different measures. That is detected in three cases, each logged with the collection involved: a chunk returned without a usable dense vector, a vector of zero magnitude, and a vector whose dimensionality differs from the query's. Note the limit of that last one: it catches a collection embedded with a model of a *different* dimensionality, but a different model producing the *same* dimensionality is indistinguishable here and would still be scored, so keep linked projects on one embedding model.
