@@ -533,9 +533,9 @@ I built SocratiCode because I regularly work on existing, large, and complex cod
 | Feature | Claude Code | Cursor | VS Code Copilot | + SocratiCode |
 |:--------|:-----------:|:------:|:---------------:|:-------------:|
 | Text / grep search | ✅ | ✅ | ✅ | ✅ |
-| Semantic search | — | ✅ | ✅¹ | ✅ |
+| Indexed semantic code search | — | No³ | ✅¹ | ✅ |
 | Hybrid search (fused) | — | — | — | ✅ |
-| Code dependency graph | — | — | ✅² | ✅ |
+| Code dependency graph | — | — | Usages² | ✅ |
 | Symbol-level impact / blast radius | — | — | — | ✅ |
 | Call-flow tracing (entry point → callees) | — | — | — | ✅ |
 | Interactive visual graph explorer | — | — | — | ✅ |
@@ -549,9 +549,9 @@ I built SocratiCode because I regularly work on existing, large, and complex cod
 | Resumable indexing | — | — | — | ✅ |
 | Live file watching | — | ✅ | — | ✅ |
 
-<sub>¹ VS Code Copilot: remote index via GitHub / Azure DevOps; local "External Ingest" gradually rolling out. ² LSP-based Find References / Go to Definition (Usages tool), not a full dependency graph. ³ Cursor: embeddings processed on Cursor servers (encrypted in transit and at rest). ⁴ VS Code Copilot: remote index hosted on GitHub / Azure DevOps. Sources: [Cursor docs](https://docs.cursor.com/context/codebase-indexing), [Claude Code docs](https://docs.anthropic.com/en/docs/claude-code/overview), [VS Code Copilot docs](https://code.visualstudio.com/docs/copilot/chat/codebase-context).</sub>
+<sub>¹ VS Code Copilot can use supported GitHub and Azure DevOps repository indexes. ² Usages finds references, implementations, and definitions. ³ Recent Cursor releases use local Instant Grep for code search, and AI requests go through Cursor's backend. ⁴ Copilot external ingest uploads indexable workspace files to GitHub when enabled and permitted by policy. See [Cursor code search](https://forum.cursor.com/t/what-do-you-think-about-cursor-removing-the-codebase-indexing-settings/165899/5), [Cursor data use](https://cursor.com/data-use), [Claude Code docs](https://code.claude.com/docs/en/overview), and [VS Code Copilot workspace context](https://code.visualstudio.com/docs/agents/reference/workspace-context).</sub>
 
-> **🔌 The context lives with your codebase, not with the assistant.** Built-in indexes (Cursor's, Copilot's) are tied to that one tool — switch assistants and you start from scratch. SocratiCode is independent: index once, then plug it into Claude Code, Cursor, Copilot, Windsurf, your own private model, or all of them at once. They share the same understanding of your code.
+> **🔌 Share one index across compatible assistants.** With a [team-shared SocratiCode index](docs/guides/team.md), teammates can query the same indexed code and configured context artifacts, such as API specs and database schemas, from their own MCP hosts.
 
 On VS Code's 2.45M‑line codebase, SocratiCode answers architectural questions with **61% less data**, **84% fewer steps**, and **37× faster** response than a grep‑based AI agent. [Full benchmark →](#real-world-benchmark-vs-code-245m-lines-of-code-with-claude-opus-46)
 
