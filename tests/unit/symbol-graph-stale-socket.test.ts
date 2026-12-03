@@ -47,9 +47,7 @@ describe("symbol-graph store: requests on a connection closed during a slow step
   }
 
   beforeAll(async () => {
-    server = new Worker(new URL("../helpers/idle-closing-qdrant-server.mjs", import.meta.url), {
-      workerData: { idleMs: IDLE_MS },
-    });
+    server = new Worker(new URL("../helpers/idle-closing-qdrant-server.mjs", import.meta.url));
     const { port } = await new Promise<{ port: number }>((resolve) => server.once("message", resolve));
     process.env.QDRANT_URL = `http://127.0.0.1:${port}`;
     store = await import("../../src/services/symbol-graph-store.js");
@@ -84,7 +82,11 @@ describe("symbol-graph store: requests on a connection closed during a slow step
   }
 
   it.each(["EPIPE", "ECONNRESET"])("replays the same upsert once after %s and persists the payload", async (code) => {
-    const upsert = vi.spyOn(qdrant.getClient(), "upsert").mockRejectedValueOnce(transportError(code));
+    const upsert = vi.spyOn(qdrant.getClient(), "upsert").mockImplementationOnce(async () => {
+      // The fixture connection must stay available for the real replay after this delay.
+      slowSynchronousStep();
+      throw transportError(code);
+    });
     const expected = payload("v1");
     await store.saveFilePayloads("p", [expected], "g1");
     expect(upsert).toHaveBeenCalledTimes(2);
@@ -109,6 +111,7 @@ describe("symbol-graph store: requests on a connection closed during a slow step
   });
 
   it("retries an upsert sent after the slow step, and stores the payload", async () => {
+    await ask({ type: "reset", idleMs: IDLE_MS });
     await store.saveFilePayloads("p", [payload("v1")], "g1");
     slowSynchronousStep();
     await store.saveFilePayloads("p", [payload("v2")], "g1");
@@ -116,6 +119,7 @@ describe("symbol-graph store: requests on a connection closed during a slow step
   });
 
   it("retries a collection check sent after the slow step", async () => {
+    await ask({ type: "reset", idleMs: IDLE_MS });
     await store.saveFilePayloads("p", [payload("v1")], "g1");
     store.resetSymbolGraphCollectionCache();
     slowSynchronousStep();
@@ -124,6 +128,7 @@ describe("symbol-graph store: requests on a connection closed during a slow step
   });
 
   it("retries a shard load sent after the slow step", async () => {
+    await ask({ type: "reset", idleMs: IDLE_MS });
     const reverseEdges = { "src/a.ts#alpha": ["src/b.ts#beta"] };
     await store.saveReverseShard("p", 9, reverseEdges, "g1");
     slowSynchronousStep();

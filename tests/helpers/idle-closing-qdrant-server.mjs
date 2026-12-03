@@ -9,9 +9,9 @@
  * `/collections/<name>/points`) and retrieve points by id (any other method
  * there). Every other path, point delete and scroll included, answers 404.
  *
- * workerData: { idleMs } — close a keep-alive connection idle this long.
  * Posts { port } once listening, then answers messages from the parent:
- *   { id, type: "reset", close?, reject? } — clear all state; `close`
+ *   { id, type: "reset", idleMs?, close?, reject? } — clear all state;
+ *     `idleMs` enables idle connection closes for this scenario. `close`
  *     ({ method, path, count }) closes the connection without a reply for the
  *     next `count` matching requests; `reject` ({ method, path }) answers the
  *     next matching request with HTTP 400. `path` is a RegExp source.
@@ -20,10 +20,11 @@
  */
 
 import { createServer } from "node:http";
-import { parentPort, workerData } from "node:worker_threads";
+import { parentPort } from "node:worker_threads";
 
 const collections = new Map();
 let requests = [];
+let idleClose = null;
 let close = null;
 let reject = null;
 
@@ -86,7 +87,12 @@ const server = createServer((req, res) => {
   req.on("data", (chunk) => chunks.push(chunk));
   req.on("end", () => {
     res.on("finish", () => {
-      req.socket.idleTimer = setTimeout(() => halfClose(req.socket), workerData.idleMs);
+      const idleCloseAtReply = idleClose;
+      if (idleCloseAtReply) {
+        req.socket.idleTimer = setTimeout(() => {
+          if (idleClose === idleCloseAtReply) halfClose(req.socket);
+        }, idleCloseAtReply.delayMs);
+      }
     });
     handle(req, res, Buffer.concat(chunks).toString("utf8"));
   });
@@ -99,6 +105,7 @@ parentPort.on("message", (msg) => {
   if (msg.type === "reset") {
     collections.clear();
     requests = [];
+    idleClose = msg.idleMs === undefined ? null : { delayMs: msg.idleMs };
     close = msg.close ? { ...msg.close } : null;
     reject = msg.reject ?? null;
     parentPort.postMessage({ id: msg.id });
