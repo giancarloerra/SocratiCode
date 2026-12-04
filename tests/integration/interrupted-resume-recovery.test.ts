@@ -49,9 +49,11 @@ vi.mock("../../src/services/embeddings.js", async (importOriginal) => {
 
 const { collectionName, projectIdFromPath } = await import("../../src/config.js");
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
-const { indexProject, updateProjectIndex } = await import("../../src/services/indexer.js");
+const { hashContent, indexProject, updateProjectIndex } = await import("../../src/services/indexer.js");
+const { generateEmbeddings } = await import("../../src/services/embeddings.js");
 const {
   deleteFileChunks,
+  getClient,
   getCollectionInfo,
   listIndexedFilePaths,
   loadProjectEffectiveProfile,
@@ -240,9 +242,87 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   }, 180_000);
 
+  async function seedMixedFile(project: string, currentText: string) {
+    const collection = collectionName(projectIdFromPath(project));
+    const client = getClient();
+    const points = async (file: string) => (await client.scroll(collection, {
+      filter: { must: [{ key: "relativePath", match: { value: file } }] },
+      with_payload: true, with_vector: true, limit: 100,
+    })).points;
+    const oldText = Array.from({ length: 250 }, (_, i) => `Old line ${i} contains material from the previous version.`).join("\n");
+    // The old hash is still correct for the second file.
+    await writeFiles(project, { "changed.txt": oldText, "kept.txt": oldText });
+    await indexProject(project);
+    const old = await points("changed.txt");
+    const kept = await points("kept.txt");
+    await writeFiles(project, { "changed.txt": currentText });
+    await updateProjectIndex(project);
+    const current = await points("changed.txt");
+    const stale = old.find(point => !current.some(({ id }) => id === point.id));
+    if (!stale?.vector) throw new Error("Expected a tail chunk from the original file");
+
+    // Restore an actual old chunk alongside the current points and manifest.
+    await client.upsert(collection, { wait: true, points: [{ id: stale.id, vector: stale.vector, payload: stale.payload }] });
+    expect(await points("changed.txt")).toHaveLength(current.length + 1);
+    expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent(currentText));
+    return { collection, points, current, kept };
+  }
+
+  it.each([indexProject, updateProjectIndex])("repairs mixed chunks with current metadata through %p", async (run) => {
+    const project = path.join(root, "mixed");
+    try {
+      const { points, current, kept } = await seedMixedFile(project, "One current line.\n");
+      expect(current).toHaveLength(1);
+      const embed = vi.mocked(generateEmbeddings);
+      embed.mockClear();
+      await run(project);
+      expect(await points("changed.txt")).toEqual(current);
+      expect(await points("kept.txt")).toEqual(kept);
+      expect(embed.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+      expect(await updateProjectIndex(project)).toMatchObject({ added: 0, updated: 0, removed: 0, chunksCreated: 0 });
+      expect(embed.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each(["present", "removed"] as const)("recovers after a partial replacement when the file is %s", async (fileState) => {
+    const project = path.join(root, "partial");
+    try {
+      const text = Array.from({ length: 110 }, (_, i) => `Current line ${i} contains replacement material.`).join("\n");
+      const { collection, points, current, kept } = await seedMixedFile(project, text);
+      expect(current.length).toBeGreaterThan(1);
+      const qdrant = await import("../../src/services/qdrant.js");
+      const write = qdrant.upsertPreEmbeddedChunks;
+      const partialWrite = vi.spyOn(qdrant, "upsertPreEmbeddedChunks").mockImplementationOnce(async (name, batch) => {
+        await write(name, batch.slice(0, 1));
+        throw new Error("Interrupted after the first replacement point");
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow("Interrupted after the first replacement point");
+      } finally {
+        partialWrite.mockRestore();
+      }
+      expect(await points("changed.txt")).toHaveLength(1);
+      expect((await loadProjectHashes(collection))?.has("changed.txt")).toBe(false);
+
+      if (fileState === "removed") {
+        await fsp.unlink(path.join(project, "changed.txt"));
+        expect(await updateProjectIndex(project)).toMatchObject({ removed: 1, chunksCreated: 0 });
+        expect(await points("changed.txt")).toEqual([]);
+      } else {
+        expect(await updateProjectIndex(project)).toMatchObject({ updated: 1, chunksCreated: current.length });
+        expect(await points("changed.txt")).toEqual(current);
+      }
+      expect(await points("kept.txt")).toEqual(kept);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it("leaves a healthy completed index alone", async () => {
     // The reconciliation must not become a reason to re-embed a clean index:
-    // scoped to `in-progress`, a completed run does no scroll and no extra work.
+    // records and chunks that agree with the file require no new embeddings.
     const project = path.join(root, "healthy");
     await fsp.mkdir(project, { recursive: true });
     await writeFiles(project, { "a.ts": "export const a = 1;\n" });

@@ -447,9 +447,9 @@ describe("symbol-graph-contract (End-to-End Pipeline on Disk)", () => {
     }
     expect(hashes.size).toBe(3);
     await saveProjectMetadata(collection, tmpDir, hashes.size, hashes.size, hashes, "completed", profile);
-    for (const rel of hashes.keys()) {
+    for (const [rel, contentHash] of hashes) {
       await clientInstance.upsert(collection, {
-        points: [{ id: rel, vector: [0], payload: { relativePath: rel } }],
+        points: [{ id: rel, vector: [0], payload: { relativePath: rel, contentHash } }],
       });
     }
 

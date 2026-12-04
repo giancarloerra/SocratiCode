@@ -266,6 +266,21 @@ describe("acquireProjectLock", () => {
 });
 
 describe("indexProject when the lock is lost mid-run", () => {
+  it.each(["indexProject", "updateProjectIndex"] as const)("%s starts no writes after losing the lock during chunk reconciliation", async (entry) => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { getClient } = await import("../../src/services/qdrant.js");
+    await fsp.writeFile(path.join(tmp, "a.ts"), "export const a = 1;\n");
+    await indexer.indexProject(tmp);
+    savedStatuses.length = 0;
+    vi.spyOn(getClient(), "scroll").mockImplementationOnce(async () => {
+      compromise?.(new Error("lock lost during the point scan"));
+      return { points: [], next_page_offset: null };
+    });
+
+    expect((await indexer[entry](tmp)).cancelled).toBe(true);
+    expect(savedStatuses).toEqual([]);
+  });
+
   it("stops, and leaves the collection short of completed", async () => {
     const indexer = await import("../../src/services/indexer.js");
     const project = await fsp.mkdtemp(path.join(tmp, "project-"));

@@ -649,7 +649,7 @@ export async function removeProjectReclamationEntry(
 }
 
 /**
- * Scroll one payload field across an entire collection.
+ * Scroll selected payload fields across an entire collection.
  *
  * Enumeration has to be complete, because callers use it to decide what exists.
  * So this follows the cursor rather than taking the first page, retries a
@@ -657,16 +657,16 @@ export async function removeProjectReclamationEntry(
  * cursor ever fails to advance — an unbounded cursor loop cannot be caught,
  * since an infinite loop never throws.
  *
- * Only `field` is fetched. A point can carry a large payload — a project's
+ * Only the requested fields are fetched. A point can carry a large payload — a project's
  * entire path-to-hash map, in the metadata collection — so an unprojected read
  * scales with the stored data rather than with the number of points.
  */
-async function scrollPayloadField(
+async function scrollPayloadFields(
   collName: string,
-  field: string,
+  fields: string[],
   label: string,
   pageSize: number,
-  visit: (value: unknown) => void,
+  visit: (payload: Record<string, unknown> | null | undefined) => void,
 ): Promise<void> {
   const qdrant = getClient();
   let offset: string | number | Record<string, unknown> | undefined | null;
@@ -676,18 +676,17 @@ async function scrollPayloadField(
       () =>
         qdrant.scroll(collName, {
           limit: pageSize,
-          with_payload: { include: [field] },
+          with_payload: { include: fields },
           with_vector: false,
           ...(offset === undefined || offset === null ? {} : { offset }),
         }),
       label,
     );
-    for (const point of page.points) visit(point.payload?.[field]);
+    for (const point of page.points) visit(point.payload);
 
     const next = page.next_page_offset;
     if (next !== undefined && next !== null && JSON.stringify(next) === JSON.stringify(offset)) {
-      logger.warn(`${label}: cursor did not advance, stopping`, { collName });
-      break;
+      throw new Error(`${label}: cursor did not advance during scroll of ${collName}`);
     }
     offset = next;
   } while (offset !== undefined && offset !== null);
@@ -722,12 +721,13 @@ export async function listCodebaseCollections(): Promise<string[]> {
       // the hundredth point, and fetched every project's whole hash map to
       // read one string per point.
       const seen = new Set(result);
-      await scrollPayloadField(
+      await scrollPayloadFields(
         METADATA_COLLECTION,
-        "collectionName",
+        ["collectionName"],
         "listCodebaseCollections(metadata)",
         1000,
-        (value) => {
+        (payload) => {
+          const value = payload?.collectionName;
           // Narrow rather than cast: optional chaining guards null and
           // undefined, so a non-string here would have reached `.startsWith`
           // and thrown, taking out a read-only listing over one bad point.
@@ -1286,21 +1286,26 @@ export async function searchChunksWithFilter(
  *
  * Pages through with `scroll` rather than `facet` deliberately — facet takes a
  * limit and offers no cursor, so it cannot enumerate a repository's worth of
- * paths reliably. Payload is narrowed to the one field and vectors are excluded,
- * so the cost is one small round trip per `pageSize` points.
+ * paths reliably. Reconciliation also needs the file hash on each point.
+ * Neither operation reads chunk text or vectors.
  */
 export async function listIndexedFilePaths(
   collName: string,
   pageSize = 1000,
+  visitChunkHash?: (relativePath: string, contentHash: unknown) => void,
 ): Promise<Set<string>> {
   const paths = new Set<string>();
-  await scrollPayloadField(
+  await scrollPayloadFields(
     collName,
-    "relativePath",
+    visitChunkHash ? ["relativePath", "contentHash"] : ["relativePath"],
     `listIndexedFilePaths(${collName})`,
     pageSize,
-    (value) => {
-      if (typeof value === "string") paths.add(value);
+    (payload) => {
+      const relativePath = payload?.relativePath;
+      if (typeof relativePath === "string") {
+        paths.add(relativePath);
+        visitChunkHash?.(relativePath, payload?.contentHash);
+      }
     },
   );
   return paths;

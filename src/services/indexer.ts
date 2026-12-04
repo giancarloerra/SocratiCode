@@ -65,7 +65,7 @@ import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
 export const FILE_SCAN_BATCH = 50; // Number of files to scan/chunk in parallel (I/O only, no network)
 
 
-/** State for tracking indexed files per project (loaded from Qdrant on first use) */
+/** A full-index fallback can reuse the hashes loaded under the same project lock. */
 const projectHashes = new Map<string, Map<string, string>>();
 const projectHashesLoaded = new Set<string>();
 
@@ -274,65 +274,45 @@ async function getProjectHashes(projectId: string, collection: string, resolvedP
 }
 
 /**
- * Drop hashes for files that have no chunks left in the collection.
- *
- * An interrupted run can leave the two out of step. The stored hashes are
- * checkpointed as `in-progress`, then chunks for files that disappeared are
- * deleted, and only afterwards is the pruned hash map written back. Stop
- * between those steps — a crash, a cancellation, a host that exits — and the
- * collection keeps hashes for points that are gone.
- *
- * Nothing recovers from that on its own. The next run reads the file, computes
- * the same content hash, matches the stale entry and skips it, so the missing
- * chunks are never rebuilt. `codebase_index` does not help either: it takes the
- * same skip. Until now the only way back was deleting the collection and
- * starting over.
- *
- * Reconciling the hash map against the points that actually exist turns that
- * into a self-healing case: a file whose chunks are absent loses its hash, so
- * the very next run re-indexes it.
- *
- * SCOPE — deliberately limited to a resume from `in-progress`.
- *
- * This costs one paged scroll of the collection, which is cheap next to
- * indexing but not free: a repository of ~60k points is ~60 round trips, and a
- * healthy incremental otherwise finishes in seconds. Running it on every index
- * would also catch chunk loss from causes other than interruption, and that is
- * a defensible choice — but it taxes the common path to guard against the rare
- * one. Interruption is the failure mode with a known mechanism, and it is the
- * one that is marked in the metadata, so it is what this checks. If loss is
- * ever observed after a run that completed cleanly, widening this is the
- * change to make, and the only cost is the scroll.
+ * A file can be skipped only if its manifest hash and every stored chunk agree.
+ * Remove untrusted hashes before the first checkpoint, so a failed replacement
+ * is retried even if some of its current chunks were already written. Keep the
+ * paths separately: a missing hash does not make existing points a new file.
  */
-async function reconcileHashesWithStoredPoints(
-  collection: string,
-  hashes: Map<string, string>,
-  projectId: string,
-): Promise<number> {
-  if (hashes.size === 0) return 0;
+async function reconcileHashesWithStoredPoints(collection: string, hashes: Map<string, string>) {
+  const interrupted = await loadIndexingStatus(collection) === "in-progress";
+  const pathsToRepair = new Set<string>();
+  const storedPaths = await listIndexedFilePaths(collection, undefined, (relativePath, storedHash) => {
+    if (!hashes.has(relativePath) || storedHash !== hashes.get(relativePath)) pathsToRepair.add(relativePath);
+  });
 
-  const present = await listIndexedFilePaths(collection);
-  // An empty collection is not evidence of loss — a fresh index legitimately has
-  // no points yet, and clearing every hash there would force a full re-embed for
-  // no reason. Only prune when there is something to compare against.
-  if (present.size === 0) return 0;
-
-  let dropped = 0;
-  for (const [relativePath] of hashes) {
-    if (!present.has(relativePath)) {
-      hashes.delete(relativePath);
-      dropped++;
+  // A completed index may intentionally contain files with zero chunks. Only
+  // interrupted runs need the existing recovery for entirely missing points.
+  if (interrupted && storedPaths.size > 0) {
+    for (const relativePath of hashes.keys()) {
+      if (!storedPaths.has(relativePath)) hashes.delete(relativePath);
     }
   }
-  if (dropped > 0) {
-    logger.info("Reconciled hashes against stored points; files with no chunks will be re-indexed", {
-      projectId,
-      collection,
-      filesRestored: dropped,
-      hashesRemaining: hashes.size,
-    });
+  const trackedPaths = new Set(hashes.keys());
+  for (const relativePath of pathsToRepair) {
+    // A replacement can be interrupted after writing points but before its
+    // checkpoint. If the file was since removed, those points must go too.
+    if (interrupted) trackedPaths.add(relativePath);
+    hashes.delete(relativePath);
   }
-  return dropped;
+  return { trackedPaths, pathsToRepair };
+}
+
+function cancelledBeforeIndexWrites(projectPath: string, progress: IndexingProgress, onProgress?: (message: string) => void): boolean {
+  if (!isCancellationRequested(projectPath)) return false;
+  const completedAt = Date.now();
+  const message = "Indexing cancelled before writing any chunks or checkpoints.";
+  onProgress?.(message);
+  lastCompleted.set(projectPath, {
+    type: progress.type, completedAt, durationMs: completedAt - progress.startedAt,
+    filesProcessed: 0, chunksCreated: 0, error: message,
+  });
+  return true;
 }
 
 /**
@@ -1066,6 +1046,8 @@ export async function indexProject(
     return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
   }
   try {
+    // Another process can checkpoint this project between lock acquisitions.
+    invalidateProjectHashesForIdentity(projectId);
     return await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
   } finally {
     await releaseProjectLock(resolvedPath, "index", projectId);
@@ -1092,7 +1074,6 @@ async function indexProjectLocked(
 
   try {
   await target?.assertCurrent();
-  if (target) invalidateProjectHashesForIdentity(projectId);
   const collection = collectionName(projectId);
   const hashes = await getProjectHashes(projectId, collection, resolvedPath);
 
@@ -1112,20 +1093,11 @@ async function indexProjectLocked(
   }
   const hasExistingData = existingInfo !== null && existingInfo.pointsCount > 0;
 
-  // Resuming from `in-progress` is the one state where hashes are known to
-  // outlive the chunks they describe, so it is the one state that pays for the
-  // reconciliation scroll. See reconcileHashesWithStoredPoints for why this is
-  // scoped rather than run on every index.
-  if (hasExistingData) {
-    // Strict read on purpose: getProjectMetadata() answers null for any failure,
-    // so using it here would turn a transient metadata error into "not
-    // interrupted", skip the recovery that error should have triggered, and let
-    // the run persist a still-damaged index as completed. A failed read must
-    // abort instead.
-    const persisted = await loadIndexingStatus(collection);
-    if (persisted === "in-progress") {
-      await reconcileHashesWithStoredPoints(collection, hashes, projectId);
-    }
+  const { trackedPaths, pathsToRepair } = hasExistingData
+    ? await reconcileHashesWithStoredPoints(collection, hashes)
+    : { trackedPaths: new Set<string>(), pathsToRepair: new Set<string>() };
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
 
   const storedProfile = existingInfo === null
@@ -1233,7 +1205,8 @@ async function indexProjectLocked(
             indexFormatVersion: effectiveProfile.indexFormatVersion,
           });
           return { relativePath, absolutePath, contentHash, chunks };
-        } catch {
+        } catch (err) {
+          if (pathsToRepair.has(relativePath)) throw err;
           return null;
         }
       }),
@@ -1253,8 +1226,8 @@ async function indexProjectLocked(
     // Delete old chunks for changed files
     progress.phase = "cleaning stale chunks";
     for (const file of chunkedFiles) {
-      if (hashes.has(file.relativePath)) {
-        await deleteFileChunks(collection, file.relativePath, Boolean(target));
+      if (trackedPaths.has(file.relativePath) || pathsToRepair.has(file.relativePath)) {
+        await deleteFileChunks(collection, file.relativePath, Boolean(target) || pathsToRepair.has(file.relativePath));
       }
     }
 
@@ -1262,9 +1235,9 @@ async function indexProjectLocked(
     const currentFileSet = new Set(
       files.filter((relativePath) => !oversizedFiles.has(relativePath)),
     );
-    for (const [filePath] of hashes) {
+    for (const filePath of trackedPaths) {
       if (!currentFileSet.has(filePath)) {
-        await deleteFileChunks(collection, filePath, Boolean(target));
+        await deleteFileChunks(collection, filePath, Boolean(target) || pathsToRepair.has(filePath));
         hashes.delete(filePath);
       }
     }
@@ -1609,7 +1582,7 @@ export async function updateProjectIndex(
 
   try {
   await target?.assertCurrent();
-  if (target) invalidateProjectHashesForIdentity(projectId);
+  invalidateProjectHashesForIdentity(projectId);
   const collection = collectionName(projectId);
   const hashes = await getProjectHashes(projectId, collection, resolvedPath);
 
@@ -1637,18 +1610,6 @@ export async function updateProjectIndex(
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
-  // Same reconciliation as indexProject, and needed here for the same reason:
-  // an incremental is what usually runs after an interruption, so this is the
-  // path that would otherwise trust a hash whose chunks are gone and skip the
-  // file forever. Scoped to `in-progress` — see reconcileHashesWithStoredPoints.
-  {
-    // Strict read — see the note at the matching gate in indexProject.
-    const persisted = await loadIndexingStatus(collection);
-    if (persisted === "in-progress") {
-      await reconcileHashesWithStoredPoints(collection, hashes, projectId);
-    }
-  }
-
   if (hashes.size === 0) {
     // Collection has data but no hashes — do NOT fall through to a clean full index
     // that might delete the collection. Instead, call indexProject which will detect
@@ -1662,6 +1623,10 @@ export async function updateProjectIndex(
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
+  const { trackedPaths, pathsToRepair } = await reconcileHashesWithStoredPoints(collection, hashes);
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
+  }
   const storedProfile = await loadProjectEffectiveProfile(collection);
   const effectiveProfile = resolveEffectiveIndexProfile(
     "code",
@@ -1741,8 +1706,9 @@ export async function updateProjectIndex(
             extensionLanguageMap: effectiveExtensionMap,
             indexFormatVersion: effectiveProfile.indexFormatVersion,
           });
-          return { relativePath, absolutePath, contentHash, chunks, isNew: !existingHash };
-        } catch {
+          return { relativePath, absolutePath, contentHash, chunks, isNew: !trackedPaths.has(relativePath) && !pathsToRepair.has(relativePath) };
+        } catch (err) {
+          if (pathsToRepair.has(relativePath)) throw err;
           // Only a stat or read that failed counts: a file that was read and
           // then failed to chunk is not unreadable, and marking it so would
           // rebuild the graph on every run for as long as it stayed that way.
@@ -1773,7 +1739,7 @@ export async function updateProjectIndex(
     progress.phase = "cleaning stale chunks";
     for (const file of changedFiles) {
       if (!file.isNew) {
-        await deleteFileChunks(collection, file.relativePath, Boolean(target));
+        await deleteFileChunks(collection, file.relativePath, Boolean(target) || pathsToRepair.has(file.relativePath));
       }
     }
 
@@ -1904,9 +1870,9 @@ export async function updateProjectIndex(
   await target?.assertCurrent();
   progress.phase = "removing deleted files";
   const removedRelPaths: string[] = [];
-  for (const [filePath] of hashes) {
+  for (const filePath of trackedPaths) {
     if (!currentFileSet.has(filePath)) {
-      await deleteFileChunks(collection, filePath, Boolean(target));
+      await deleteFileChunks(collection, filePath, Boolean(target) || pathsToRepair.has(filePath));
       hashes.delete(filePath);
       removed++;
       removedRelPaths.push(filePath);

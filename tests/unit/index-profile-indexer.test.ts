@@ -231,6 +231,22 @@ describe("code-index effective profile compatibility", () => {
     expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget);
   });
 
+  it.each(["updateProjectIndex", "indexProject"] as const)("%s reloads another writer's file hashes after acquiring the lock", async (entry) => {
+    const indexer = await loadIndexer();
+    const project = await createProject("kept.txt", "unchanged");
+    collectionInfo = { pointsCount: 1, status: "green" };
+    storedHashes = new Map([["kept.txt", indexer.hashContent("unchanged")]]);
+    await indexer[entry](project);
+
+    // The other writer added a multi-chunk file while this session was idle.
+    storedHashes = new Map([["kept.txt", indexer.hashContent("unchanged")], ["shortened.txt", indexer.hashContent("older content")]]);
+    await fsp.writeFile(path.join(project, "shortened.txt"), "short");
+    await indexer[entry](project);
+
+    expect(deletedFiles).toEqual(["shortened.txt"]);
+    expect(savedMetadata.at(-1)?.hashes.get("shortened.txt")).toBe(indexer.hashContent("short"));
+  });
+
   it("Git refresh preserves legacy profiles, reloads hashes, and keeps locks and writes tied to the captured identity", async () => {
     const indexer = await loadIndexer();
     const project = await createProject("notes.txt", "original source");

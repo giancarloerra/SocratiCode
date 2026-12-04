@@ -380,7 +380,7 @@ When `codebase_index` is called:
 5. FILE SCANNING & CHUNKING (parallel batches of 50 files)
    ├── Read file content (skip if > 5 MB or unreadable)
    ├── Hash content: SHA-256 → 16-char prefix
-   ├── Skip if hash matches existing (re-index mode)
+   ├── During re-indexing, skip when the file and stored chunks agree with the manifest
    ├── Chunk using three-tier strategy:
    │   ├── Minified/bundled (avg line length > 500): character-based chunking
    │   │   └── Splits at safe boundaries (newline, space, semicolon, comma)
@@ -466,16 +466,16 @@ When `codebase_update` is called:
 2. Enumerate current files on disk
    └── Same filtering as full index (extensions, ignore rules)
 
-3. Compare against in-memory hash map
-   ├── File hash matches → skip (unchanged)
-   ├── File hash differs → delete old chunks, re-chunk, re-embed, upsert
-   ├── File not in hash map → new file, chunk, embed, upsert
-   └── Hash map entry not on disk → deleted file, remove chunks
+3. Compare each file with the persisted hash and stored chunks
+   ├── File, manifest and stored chunk hashes agree → skip
+   ├── Changed file or inconsistent chunks → replace that file’s chunks
+   ├── New file → chunk, embed and upsert
+   └── Previously tracked file no longer on disk → remove its chunks
 
 4. Return delta: { added, updated, removed, chunksCreated, cancelled }
 ```
 
-> **Note**: File content hashes are persisted in Qdrant after each batch. On server restart, hashes are loaded from Qdrant on first use, so incremental updates remain truly incremental across restarts.
+Each writer reloads file hashes after it acquires the project’s index lock. For an existing nonempty index, both indexing entry points page through the stored paths and file hashes, up to 1,000 points per request. This check reads neither chunk text nor vectors. When a file contains obsolete chunks, its hash is omitted from the checkpoint until its replacement chunks have been written. A subsequent update can therefore finish an interrupted repair. Healthy files keep their embeddings.
 
 ---
 
