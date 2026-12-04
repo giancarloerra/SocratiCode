@@ -37,7 +37,7 @@ let cancelDuringCompletedUpsert: (() => void) | null = null;
  * terminal write would never reach it.
  */
 let lastMetadata: Record<string, unknown> | null = null;
-let storedPoints = 0;
+const storedPoints = new Map<string, { id: string; payload?: Record<string, unknown> }>();
 /** Every indexingStatus value written to the metadata collection. */
 const savedStatuses: string[] = [];
 
@@ -67,21 +67,30 @@ vi.mock("@qdrant/js-client-rest", () => ({
     }
     async getCollection() {
       return {
-        points_count: storedPoints,
+        points_count: storedPoints.size,
         status: "green",
         config: { params: { vectors: { dense: { size: 3, distance: "Cosine" } } } },
       };
     }
     async createCollection() {}
     async createPayloadIndex() {}
-    async scroll() {
-      return { points: [], next_page_offset: null };
+    async scroll(_name: string, options?: { filter?: { must: { key?: string; match?: { value: string } }[] } }) {
+      const file = options?.filter?.must.find(condition => condition.key === "relativePath")?.match?.value;
+      const points = [...storedPoints.values()].filter(point => !file || point.payload?.relativePath === file);
+      return { points: points.sort((a, b) => a.id.localeCompare(b.id)), next_page_offset: null };
     }
-    async delete() {}
+    async delete(_name: string, options?: { filter?: { must: { key?: string; match?: { value: string }; has_id?: string[] }[] } }) {
+      const criteria = options?.filter?.must ?? [];
+      const file = criteria.find(condition => condition.key === "relativePath")?.match?.value;
+      const ids = criteria.find(condition => condition.has_id)?.has_id;
+      for (const [id, point] of storedPoints) {
+        if (file === point.payload?.relativePath && (!ids || ids.includes(id))) storedPoints.delete(id);
+      }
+    }
     async retrieve() {
       return lastMetadata === null ? [] : [{ payload: lastMetadata }];
     }
-    async upsert(_c: string, body: { points: Array<{ payload?: Record<string, unknown> }> }) {
+    async upsert(_c: string, body: { points: Array<{ id: string; payload?: Record<string, unknown> }> }) {
       if (fireOnNextUpsert) {
         fireOnNextUpsert = false;
         compromise?.(new Error("ENOENT: lock file no longer exists"));
@@ -104,7 +113,7 @@ vi.mock("@qdrant/js-client-rest", () => ({
           savedStatuses.push(status);
           lastMetadata = p.payload ?? null;
         } else {
-          storedPoints++;
+          storedPoints.set(String(p.id), p);
         }
       }
     }
@@ -205,7 +214,7 @@ beforeEach(async () => {
   fireDuringArtifacts = false;
   cancelDuringCompletedUpsert = null;
   lastMetadata = null;
-  storedPoints = 0;
+  storedPoints.clear();
   savedStatuses.length = 0;
   process.env = {
     ...originalEnv,

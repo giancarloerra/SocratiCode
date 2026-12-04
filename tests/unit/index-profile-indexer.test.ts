@@ -81,7 +81,23 @@ vi.mock("../../src/services/qdrant.js", () => ({
   // Returning null leaves the reconciliation gate closed, which is what these
   // tests assume: they exercise profile compatibility, not interrupted recovery.
   loadIndexingStatus: vi.fn(async () => null),
-  listIndexedFilePaths: vi.fn(async () => new Set<string>()),
+  listIndexedFilePaths: vi.fn(async (_name: string, _limit: number | undefined, visit?: (file: string, hash: string, id: string) => void) => {
+    const { chunkId } = await import("../../src/services/indexer.js");
+    const paths = new Set<string>();
+    for (const [file, hash] of storedHashes ?? []) {
+      const written = upsertedBatches.flat().filter(p => {
+        const payload = p.payload as { relativePath: string; contentHash: string };
+        return payload.relativePath === file && payload.contentHash === hash;
+      });
+      // The manually seeded baseline files each start with one chunk.
+      const ids = written.map(point => String(point.id)).sort();
+      if (!ids.length && !deletedFiles.includes(file)) ids.push(chunkId(file, 1));
+      if (ids.length) paths.add(file);
+      for (const id of new Set(ids)) visit?.(file, hash, id);
+    }
+    return paths;
+  }),
+  pruneSupersededFileChunks: vi.fn(async () => true),
   loadProjectEffectiveProfile: vi.fn(async () => storedProfile),
   loadProjectHashes: vi.fn(async () =>
     storedHashes === null ? null : new Map(storedHashes),

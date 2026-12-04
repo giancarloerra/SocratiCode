@@ -300,7 +300,10 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(current.length).toBeGreaterThan(1);
       const qdrant = await import("../../src/services/qdrant.js");
       const write = qdrant.upsertPreEmbeddedChunks;
+      const beforePartial = await points("changed.txt");
+      let firstReplacement = "";
       const partialWrite = vi.spyOn(qdrant, "upsertPreEmbeddedChunks").mockImplementationOnce(async (name, batch) => {
+        firstReplacement = batch[0].id;
         await write(name, batch.slice(0, 1));
         throw new Error("Interrupted after the first replacement point");
       });
@@ -309,6 +312,11 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       } finally {
         partialWrite.mockRestore();
       }
+      // The new writer preserves prior points during a partial replacement.
+      expect(await points("changed.txt")).toEqual(beforePartial);
+      // Also resume the historical delete-before-upsert state, in which only
+      // the first confirmed replacement remains.
+      await getClient().delete(collection, { wait: true, points: beforePartial.filter(p => p.id !== firstReplacement).map(p => p.id) });
       expect(await points("changed.txt")).toHaveLength(1);
       // Released writers use key presence to find deleted files and a truthy,
       // nonmatching hash to replace all points for a file still on disk.
@@ -718,6 +726,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       // These stored-only paths must remain outside its removal list.
       expect(pendingHashes?.has(orphan)).toBe(false);
       expect(pendingHashes?.has("runner")).toBe(false);
+      expect((await loadProjectHashes(collection, true))?.get("runner")).toBe("stored-only-chunk-repair");
       expect(await loadIndexingStatus(collection)).toBe("in-progress");
       await run(project);
       expect(await loadProjectHashes(collection)).toEqual(new Map([
@@ -925,6 +934,172 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(await loadProjectHashes(collection)).toEqual(hashes);
       expect(await updateProjectIndex(project)).toMatchObject({ added: 0, updated: 1 });
       expect(await points()).toEqual(current);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("repairs same-hash point IDs on a tracked file through %p and leaves healthy vectors untouched", async run => {
+    const project = path.join(root, "wrong-layout");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { "normal.ts": "export const healthy = 1;", "tracked.txt": "current source" });
+      await indexProject(project);
+      const client = getClient();
+      const points = async () => (await client.scroll(collection, { limit: 100, with_payload: true, with_vector: true })).points;
+      const original = await points();
+      const correct = original.find(point => point.payload?.relativePath === "tracked.txt");
+      if (!correct?.vector) throw new Error("Fixture chunk missing");
+      for (const legacy of [false, true]) {
+        if (legacy) {
+          const hashes = await loadProjectHashes(collection);
+          const profile = await loadProjectEffectiveProfile(collection);
+          if (!hashes || !profile) throw new Error("Fixture metadata missing");
+          await saveProjectMetadata(collection, project, 2, 2, hashes, "completed", profile);
+          const legacyProofs = new Map<string, string>();
+          await loadIndexingStatus(collection, legacyProofs);
+          expect(legacyProofs.size).toBe(0);
+        }
+        // The count and both file hashes stay current, but the stored start
+        // position is not one the active chunker emits for this file.
+        await client.delete(collection, { wait: true, points: [correct.id] });
+        await client.upsert(collection, { wait: true, points: [{
+          id: "00000000-0000-4000-8000-000000000099", vector: correct.vector,
+          payload: { ...correct.payload, startLine: 99, content: "superseded excerpt" },
+        }] });
+        expect((await points()).length).toBe(original.length);
+        await run(project);
+        expect(await points()).toEqual(original);
+        const proofs = new Map<string, string>();
+        await loadIndexingStatus(collection, proofs);
+        expect(proofs.get("tracked.txt")).toMatch(/^[0-9a-f]{16}:[0-9a-f]{64}$/);
+        vi.mocked(generateEmbeddings).mockClear();
+        await run(project);
+        expect(generateEmbeddings).not.toHaveBeenCalled();
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("keeps a tracked repair through empty-collection retries using %p", async run => {
+    const project = path.join(root, "last-chunk");
+    const collection = collectionName(projectIdFromPath(project));
+    const file = "changed.txt";
+    try {
+      const { points } = await seedMixedFile(project, "current file");
+      await fsp.unlink(path.join(project, "kept.txt"));
+      await deleteFileChunks(collection, "kept.txt", true);
+      const before = await points(file);
+      vi.mocked(generateEmbeddings).mockRejectedValueOnce(new Error("embedding interrupted"));
+      await expect(run(project)).rejects.toThrow(/embedding interrupted/);
+      expect(await points(file)).toEqual(before);
+      // Reproduce a checkpoint left by a writer that had already deleted its
+      // last points before its embedding request failed.
+      await deleteFileChunks(collection, file, true);
+      expect(await points(file)).toHaveLength(0);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe("pending-chunk-repair");
+      const read = fsp.readFile.bind(fsp);
+      const blocked = vi.spyOn(fsp, "readFile").mockImplementation((source, ...args) => {
+        if (String(source) === path.join(project, file)) return Promise.reject(new Error("file remains unreadable"));
+        return read(source, ...args);
+      });
+      try {
+        for (let retry = 0; retry < 2; retry++) {
+          await expect(run(project)).rejects.toThrow(/file remains unreadable/);
+          expect((await loadProjectHashes(collection))?.get(file)).toBe("pending-chunk-repair");
+          expect(await loadIndexingStatus(collection)).toBe("in-progress");
+        }
+      } finally {
+        blocked.mockRestore();
+      }
+      await run(project);
+      expect(await points(file)).toHaveLength(1);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("recovers the durable unclaimed-path checkpoint when a process stops after its last point was deleted", async () => {
+    const project = path.join(root, "empty-unclaimed");
+    const collection = collectionName(projectIdFromPath(project));
+    const file = "pending.txt";
+    try {
+      await writeFiles(project, { [file]: "live source" });
+      await indexProject(project);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!profile) throw new Error("Fixture profile missing");
+      await saveProjectMetadata(collection, project, 1, 0, new Map([[file, "stored-only-chunk-repair"]]), "in-progress", profile);
+      expect((await loadProjectHashes(collection))?.has(file)).toBe(false);
+      await deleteFileChunks(collection, file, true);
+      const read = fsp.readFile.bind(fsp);
+      const blocked = vi.spyOn(fsp, "readFile").mockImplementation((source, ...args) => {
+        if (String(source) === path.join(project, file)) return Promise.reject(new Error("pending source unreadable"));
+        return read(source, ...args);
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/pending source unreadable/);
+        expect((await loadProjectHashes(collection))?.get(file)).toBe("pending-chunk-repair");
+        expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      } finally {
+        blocked.mockRestore();
+      }
+      await updateProjectIndex(project);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent("live source"));
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([
+    [indexProject, false], [updateProjectIndex, false], [indexProject, true], [updateProjectIndex, true],
+  ] as const)("recovers a file after Qdrant applied its deletion through %p, lost response %s", async (run, lostResponse) => {
+    const project = path.join(root, "after-removal");
+    const collection = collectionName(projectIdFromPath(project));
+    const file = "returning.txt";
+    const absolute = path.join(project, file);
+    try {
+      await writeFiles(project, { [file]: "previous source", "keep.txt": "control" });
+      await indexProject(project);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture metadata missing");
+      hashes.delete(file);
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      await fsp.unlink(absolute);
+      const client = getClient();
+      const apply = client.delete.bind(client);
+      const removal = vi.spyOn(client, "delete").mockImplementationOnce(async (name, args) => {
+        const result = await apply(name, args);
+        expect(result.status).toBe("completed");
+        await fsp.writeFile(absolute, "returned source");
+        if (lostResponse) throw new Error("delete acknowledgement lost");
+        return result;
+      });
+      try {
+        await expect(run(project)).rejects.toThrow(/indexable again/);
+      } finally {
+        removal.mockRestore();
+      }
+      expect(await listIndexedFilePaths(collection)).not.toContain(file);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe("pending-chunk-repair");
+      const read = fsp.readFile.bind(fsp);
+      const blocked = vi.spyOn(fsp, "readFile").mockImplementation((source, ...args) => {
+        if (String(source) === absolute) return Promise.reject(new Error("returned file unavailable"));
+        return read(source, ...args);
+      });
+      try {
+        for (let retry = 0; retry < 2; retry++) {
+          await expect(run(project)).rejects.toThrow(/returned file unavailable/);
+          expect(await loadIndexingStatus(collection)).toBe("in-progress");
+        }
+      } finally {
+        blocked.mockRestore();
+      }
+      await run(project);
+      expect(await listIndexedFilePaths(collection)).toContain(file);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent("returned source"));
     } finally {
       await cleanupTestCollections(project);
     }

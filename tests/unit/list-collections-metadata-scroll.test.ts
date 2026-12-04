@@ -265,7 +265,7 @@ describe("chunk hash reconciliation scroll", () => {
     const { listIndexedFilePaths } = await import("../../src/services/qdrant.js");
     const visit = vi.fn();
     expect(await listIndexedFilePaths("codebase_fixture", 2, visit)).toEqual(new Set(["changed.ts"]));
-    expect(visit.mock.calls).toEqual([["changed.ts", "current"], ["changed.ts", "current"], ["changed.ts", "obsolete"]]);
+    expect(visit.mock.calls).toEqual([["changed.ts", "current", 0], ["changed.ts", "current", 1], ["changed.ts", "obsolete", 2]]);
     expect(scrollCalls).toHaveLength(2);
     for (const call of scrollCalls) {
       expect(call.with_payload).toEqual({ include: ["relativePath", "contentHash"] });

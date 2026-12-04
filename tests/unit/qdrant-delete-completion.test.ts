@@ -2,20 +2,37 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { deletePoints, deleteCollection, getCollections } = vi.hoisted(() => ({ deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn() }));
+const { deletePoints, deleteCollection, getCollections, scroll } = vi.hoisted(() => ({ scroll: vi.fn(), deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn() }));
 
 vi.mock("@qdrant/js-client-rest", () => ({
-  QdrantClient: class { delete = deletePoints; deleteCollection = deleteCollection; getCollections = getCollections; },
+  QdrantClient: class { scroll = scroll; delete = deletePoints; deleteCollection = deleteCollection; getCollections = getCollections; },
 }));
 vi.mock("../../src/services/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { deleteFileChunks, type ProjectReclamationEntry, removeProjectReclamationEntry } from "../../src/services/qdrant.js";
+import { deleteFileChunks, type ProjectReclamationEntry, pruneSupersededFileChunks, removeProjectReclamationEntry } from "../../src/services/qdrant.js";
 
 describe("file deletion completion", () => {
   beforeEach(() => {
     deletePoints.mockReset().mockResolvedValue({ status: "completed" });
+  });
+
+  it.each(["following page", "retry"] as const)("requests no prune %s after cancellation", async phase => {
+    let active = true;
+    scroll.mockReset().mockImplementation(async () => {
+      if (phase === "retry" || scroll.mock.calls.length > 1) {
+        active = false;
+        throw new Error("scroll unavailable");
+      }
+      return { points: [{ id: "old" }], next_page_offset: "next" };
+    });
+    deletePoints.mockImplementationOnce(async () => {
+      active = false;
+      return { status: "completed" };
+    });
+    await expect(pruneSupersededFileChunks("codebase_fixture", "file.ts", new Set(["current"]), () => active, async () => {})).resolves.toBe(false);
+    expect(scroll).toHaveBeenCalledTimes(1);
   });
 
   it("preserves the existing request when completion is not requested", async () => {

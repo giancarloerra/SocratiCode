@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 
+import { createHash, type Hash } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -57,6 +58,7 @@ import {
   ensureCollection,
   getCollectionInfo,
   getProjectMetadata,
+  hasFileChunks,
   listIndexedFilePaths,
   loadIndexingStatus,
   loadProjectEffectiveProfile,
@@ -213,6 +215,7 @@ async function persistIndexResult(
   effectiveProfile: EffectiveIndexProfile,
   ownsLock: () => boolean,
   pendingRepairs: boolean,
+  layouts: ReadonlyMap<string, string>,
 ): Promise<boolean> {
   await saveProjectMetadata(
     collection,
@@ -223,6 +226,7 @@ async function persistIndexResult(
     pendingRepairs ? "in-progress" : "completed",
     effectiveProfile,
     ownsLock,
+    layouts,
   );
 
   if (!ownsLock()) {
@@ -249,6 +253,7 @@ async function persistIndexResult(
     "in-progress",
     effectiveProfile,
     ownsLock,
+    layouts,
   );
   return false;
 }
@@ -266,7 +271,7 @@ async function getProjectHashes(projectId: string, collection: string, resolvedP
     // (which could cascade into a destructive clean-start).
     if (!projectHashesLoaded.has(projectId)) {
       projectHashesLoaded.add(projectId);
-      const stored = await loadProjectHashes(collection);
+      const stored = await loadProjectHashes(collection, true);
       if (stored) {
         // Migrate absolute-path keys to relative paths (one-time, transparent).
         // Indexes built before the relative-path fix stored absolute paths as hash keys.
@@ -281,34 +286,89 @@ async function getProjectHashes(projectId: string, collection: string, resolvedP
   return projectHashes.get(projectId) as Map<string, string>;
 }
 
-/** Keep ownership of every stored path until its replacement or removal succeeds. */
+interface ChunkAudit {
+  pending: Set<string>;
+  observed: Map<string, string>;
+  layouts: Map<string, string>;
+  needsCheckpoint: boolean;
+}
+
+const EMPTY_CHUNK_LAYOUT = createHash("sha256").digest("hex");
+
+/** Compare the ID stream returned by Qdrant's default ascending-ID scroll. */
 async function reconcileHashesWithStoredPoints(
-  collection: string,
-  hashes: Map<string, string>,
-  hasExistingData: boolean,
-): Promise<Set<string>> {
+  collection: string, hashes: Map<string, string>, hasExistingData: boolean, collectionExists: boolean,
+): Promise<ChunkAudit> {
   const pending = new Set<string>();
-  for (const [relativePath, value] of hashes) {
-    if (value === PENDING_CHUNK_REPAIR) pending.add(relativePath);
+  const observed = new Map<string, string>();
+  const layouts = new Map<string, string>();
+  for (const [file, hash] of hashes) {
+    if (hash === PENDING_CHUNK_REPAIR || hash === STORED_ONLY_CHUNK_REPAIR) pending.add(file);
   }
-  if (hasExistingData) {
-    const interrupted = await loadIndexingStatus(collection) === "in-progress";
-    const storedPaths = await listIndexedFilePaths(collection, undefined, (relativePath, storedHash) => {
-      if (!hashes.has(relativePath) || storedHash !== hashes.get(relativePath)) pending.add(relativePath);
+  // A pending journal entry can outlive the last point. Verify the actual
+  // collection before exposing that path to older writers for recovery.
+  if (hasExistingData || (collectionExists && pending.size > 0)) {
+    const interrupted = await loadIndexingStatus(collection, layouts) === "in-progress";
+    const streams = new Map<string, Hash>();
+    const stored = await listIndexedFilePaths(collection, undefined, (file, storedHash, id) => {
+      if (!hashes.has(file) || storedHash !== hashes.get(file)) pending.add(file);
+      let stream = streams.get(file);
+      if (!stream) {
+        stream = createHash("sha256");
+        streams.set(file, stream);
+      }
+      stream.update(String(id)).update("\n");
     });
-    // Completed indexes can legitimately have zero chunks for a file.
-    if (interrupted && storedPaths.size > 0) {
-      for (const relativePath of hashes.keys()) {
-        if (!storedPaths.has(relativePath) && !pending.has(relativePath)) hashes.delete(relativePath);
+    for (const [file, stream] of streams) observed.set(file, stream.digest("hex"));
+    for (const [file, hash] of hashes) {
+      const proof = layouts.get(file);
+      const actual = observed.get(file) ?? EMPTY_CHUNK_LAYOUT;
+      if (proof?.startsWith(`${hash}:`) && proof !== `${hash}:${actual}`) pending.add(file);
+      if (interrupted && stored.size > 0 && !stored.has(file) && !pending.has(file) && proof !== `${hash}:${EMPTY_CHUNK_LAYOUT}`) {
+        hashes.delete(file);
       }
     }
   } else {
-    hashes.clear();
+    // Drop ordinary hashes for an empty collection, but retain each pending
+    // path's original ownership across repeated failed reads.
+    for (const file of hashes.keys()) if (!pending.has(file)) hashes.delete(file);
   }
   for (const file of pending) {
-    hashes.set(file, hashes.has(file) ? PENDING_CHUNK_REPAIR : STORED_ONLY_CHUNK_REPAIR);
+    const previous = hashes.get(file);
+    const unclaimed = previous === undefined || (previous === STORED_ONLY_CHUNK_REPAIR && observed.has(file));
+    hashes.set(file, unclaimed ? STORED_ONLY_CHUNK_REPAIR : PENDING_CHUNK_REPAIR);
   }
-  return pending;
+  return { pending, observed, layouts, needsCheckpoint: false };
+}
+
+function verifiedChunkLayout(audit: ChunkAudit, file: string, hash: string | undefined): boolean {
+  return hash !== undefined && audit.layouts.get(file) === `${hash}:${audit.observed.get(file) ?? EMPTY_CHUNK_LAYOUT}`;
+}
+
+function chunksNeedingIndex(
+  absolutePath: string, relativePath: string, content: string, contentHash: string,
+  hashes: Map<string, string>, audit: ChunkAudit, profile: EffectiveIndexProfile, extensionLanguageMap: Map<string, string>,
+): FileChunk[] | null {
+  const sameContent = hashes.get(relativePath) === contentHash;
+  const observed = audit.observed.get(relativePath) ?? EMPTY_CHUNK_LAYOUT;
+  if (sameContent && verifiedChunkLayout(audit, relativePath, contentHash)) return null;
+
+  const chunks = chunkFileContent(absolutePath, relativePath, content, {
+    maxChunkChars: profile.maxChunkChars, extensionLanguageMap, indexFormatVersion: profile.indexFormatVersion,
+  });
+  const expected = createHash("sha256");
+  for (const id of chunks.map(chunk => chunk.id).sort()) expected.update(id).update("\n");
+  const signature = expected.digest("hex");
+  audit.layouts.set(relativePath, `${contentHash}:${signature}`);
+  if (sameContent) {
+    if (signature === observed) return null;
+    // A legacy file with a matching source hash can still have obsolete IDs.
+    // Publish the newly proven repair before writing its replacement.
+    hashes.set(relativePath, PENDING_CHUNK_REPAIR);
+    audit.pending.add(relativePath);
+    audit.needsCheckpoint = true;
+  }
+  return chunks;
 }
 
 function cancelledBeforeIndexWrites(projectPath: string, progress: IndexingProgress, ownsLock: () => boolean, onProgress?: (message: string) => void): boolean {
@@ -974,6 +1034,16 @@ async function removeAbsentFiles(
       if (!await deleteFileChunks(collection, file, waitForCompletion || pending.has(file), canDelete, () => verifyRemoval(file))) break;
     } catch (error) {
       if (!(error instanceof DeferredFileRemoval)) throw error;
+      // Keep original legacy ownership while unclaimed points still exist.
+      // Once they are gone, even if the delete response was lost, a normal
+      // pending key lets both generations recover the returned file.
+      const unclaimed = hashes.get(file) === STORED_ONLY_CHUNK_REPAIR;
+      const stillStored = unclaimed && await hasFileChunks(collection, file, canDelete);
+      if (!canDelete()) break;
+      if (!stillStored) {
+        hashes.set(file, PENDING_CHUNK_REPAIR);
+        pending.add(file);
+      }
       deferred.add(file);
       repairErrors.push(error.message);
       continue;
@@ -985,12 +1055,12 @@ async function removeAbsentFiles(
   return removed;
 }
 
-async function finishStoredOnlyReplacements(
-  collection: string, batch: { relativePath: string; chunks: FileChunk[] }[], hashes: ReadonlyMap<string, string>,
+async function finishRepairs(
+  collection: string, batch: { relativePath: string; chunks: FileChunk[] }[], repairs: ReadonlySet<string>,
   canDelete: () => boolean, verifyRoot: () => Promise<void>,
 ): Promise<boolean> {
   for (const file of batch) {
-    if (hashes.get(file.relativePath) !== STORED_ONLY_CHUNK_REPAIR) continue;
+    if (!repairs.has(file.relativePath)) continue;
     const currentIds = new Set(file.chunks.map(chunk => chunk.id));
     if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifyRoot)) return false;
   }
@@ -1251,7 +1321,8 @@ async function indexProjectLocked(
   }
   const hasExistingData = existingInfo !== null && existingInfo.pointsCount > 0;
 
-  const pathsToRepair = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData);
+  const audit = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData, existingInfo !== null);
+  const pathsToRepair = audit.pending;
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
@@ -1316,6 +1387,7 @@ async function indexProjectLocked(
     "in-progress",
     effectiveProfile,
     ownsLock,
+    audit.layouts,
   );
   if (files.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1351,19 +1423,11 @@ async function indexProjectLocked(
           const content = await fsp.readFile(absolutePath, "utf-8");
           const contentHash = hashContent(content);
 
-          // Skip unchanged files during re-index
-          if (hasExistingData && hashes.get(relativePath) === contentHash) {
-            return null;
-          }
-
-          const chunks = chunkFileContent(absolutePath, relativePath, content, {
-            maxChunkChars: effectiveProfile.maxChunkChars,
-            extensionLanguageMap: effectiveExtensionMap,
-            indexFormatVersion: effectiveProfile.indexFormatVersion,
-          });
+          const chunks = chunksNeedingIndex(absolutePath, relativePath, content, contentHash, hashes, audit, effectiveProfile, effectiveExtensionMap);
+          if (!chunks) return null;
           return { relativePath, absolutePath, contentHash, chunks };
         } catch (err) {
-          if (pathsToRepair.has(relativePath)) {
+          if (pathsToRepair.has(relativePath) || (hashes.has(relativePath) && !verifiedChunkLayout(audit, relativePath, hashes.get(relativePath)))) {
             repairErrors.push(`${relativePath}: ${err instanceof Error ? err.message : String(err)}`);
           }
           return null;
@@ -1378,6 +1442,10 @@ async function indexProjectLocked(
     progress.filesProcessed = Math.min(i + batch.length, files.length);
   }
 
+  if (audit.needsCheckpoint) {
+    await saveProjectMetadata(collection, resolvedPath, files.length, hashes.size - pathsToRepair.size,
+      hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts);
+  }
   await target?.assertCurrent();
   const canDelete = () => ownsLock() && !isCancellationRequested(resolvedPath);
   if (hasExistingData || pathsToRepair.size > 0) {
@@ -1386,8 +1454,8 @@ async function indexProjectLocked(
     // Delete old chunks for changed files
     progress.phase = "cleaning stale chunks";
     for (const file of chunkedFiles) {
-      if (hashes.has(file.relativePath) && hashes.get(file.relativePath) !== STORED_ONLY_CHUNK_REPAIR) {
-        const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target) || pathsToRepair.has(file.relativePath), canDelete, verifyRoot);
+      if (hashes.has(file.relativePath) && !pathsToRepair.has(file.relativePath)) {
+        const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target), canDelete, verifyRoot);
         if (!deleted) break;
       }
     }
@@ -1444,7 +1512,7 @@ async function indexProjectLocked(
     }
 
     if (batchChunkData.length === 0) {
-      if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
+      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
       for (const file of fileBatch) {
         hashes.set(file.relativePath, file.contentHash);
         pathsToRepair.delete(file.relativePath);
@@ -1459,6 +1527,7 @@ async function indexProjectLocked(
         "in-progress",
         effectiveProfile,
         ownsLock,
+        audit.layouts,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1511,7 +1580,7 @@ async function indexProjectLocked(
       );
     });
 
-    if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
+    if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
 
     // Update hashes for this batch's files
     for (const file of fileBatch) {
@@ -1531,6 +1600,7 @@ async function indexProjectLocked(
       "in-progress",
       effectiveProfile,
       ownsLock,
+      audit.layouts,
     );
     progress.batchesProcessed = batchNum;
     onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1574,6 +1644,7 @@ async function indexProjectLocked(
     effectiveProfile,
     ownsLock,
     pathsToRepair.size > 0 || repairErrors.length > 0,
+    audit.layouts,
   );
   if (!canContinue) {
     onProgress?.(`Indexing cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
@@ -1791,7 +1862,8 @@ export async function updateProjectIndex(
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
-  const pathsToRepair = await reconcileHashesWithStoredPoints(collection, hashes, true);
+  const audit = await reconcileHashesWithStoredPoints(collection, hashes, true, true);
+  const pathsToRepair = audit.pending;
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
   }
@@ -1828,6 +1900,7 @@ export async function updateProjectIndex(
     "in-progress",
     effectiveProfile,
     ownsLock,
+    audit.layouts,
   );
   if (currentFiles.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1871,16 +1944,11 @@ export async function updateProjectIndex(
           const contentHash = hashContent(content);
           const existingHash = hashes.get(relativePath);
 
-          if (existingHash === contentHash) return null;
-
-          const chunks = chunkFileContent(absolutePath, relativePath, content, {
-            maxChunkChars: effectiveProfile.maxChunkChars,
-            extensionLanguageMap: effectiveExtensionMap,
-            indexFormatVersion: effectiveProfile.indexFormatVersion,
-          });
+          const chunks = chunksNeedingIndex(absolutePath, relativePath, content, contentHash, hashes, audit, effectiveProfile, effectiveExtensionMap);
+          if (!chunks) return null;
           return { relativePath, absolutePath, contentHash, chunks, isNew: existingHash === undefined };
         } catch (err) {
-          if (pathsToRepair.has(relativePath)) {
+          if (pathsToRepair.has(relativePath) || (hashes.has(relativePath) && !verifiedChunkLayout(audit, relativePath, hashes.get(relativePath)))) {
             repairErrors.push(`${relativePath}: ${err instanceof Error ? err.message : String(err)}`);
           }
           // Only a stat or read that failed counts: a file that was read and
@@ -1896,6 +1964,10 @@ export async function updateProjectIndex(
     progress.filesProcessed = Math.min(i + batch.length, currentFiles.length);
   }
 
+  if (audit.needsCheckpoint) {
+    await saveProjectMetadata(collection, resolvedPath, currentFiles.length, hashes.size - pathsToRepair.size,
+      hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts);
+  }
   const unchangedCount = currentFiles.length - changedFiles.length;
   onProgress?.(`${changedFiles.length} files changed, ${unchangedCount} unchanged/skipped`);
   const currentFileSet = new Set(
@@ -1913,8 +1985,8 @@ export async function updateProjectIndex(
     // Delete old chunks for updated (not new) files
     progress.phase = "cleaning stale chunks";
     for (const file of changedFiles) {
-      if (!file.isNew && hashes.get(file.relativePath) !== STORED_ONLY_CHUNK_REPAIR) {
-        const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target) || pathsToRepair.has(file.relativePath), canDelete, verifyRoot);
+      if (!file.isNew && !pathsToRepair.has(file.relativePath)) {
+        const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target), canDelete, verifyRoot);
         if (!deleted) break;
       }
     }
@@ -1961,7 +2033,7 @@ export async function updateProjectIndex(
       }
 
       if (batchChunkData.length === 0) {
-        if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
+        if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
         for (const file of fileBatch) {
           hashes.set(file.relativePath, file.contentHash);
           pathsToRepair.delete(file.relativePath);
@@ -1978,6 +2050,7 @@ export async function updateProjectIndex(
           "in-progress",
           effectiveProfile,
           ownsLock,
+          audit.layouts,
         );
         progress.batchesProcessed = batchNum;
         onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -2021,7 +2094,7 @@ export async function updateProjectIndex(
       await target?.assertCurrent();
       await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock);
 
-      if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
+      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
 
       // Update hashes and counts for this batch's files
       for (const file of fileBatch) {
@@ -2043,6 +2116,7 @@ export async function updateProjectIndex(
         "in-progress",
         effectiveProfile,
         ownsLock,
+        audit.layouts,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -2087,6 +2161,7 @@ export async function updateProjectIndex(
     effectiveProfile,
     ownsLock,
     pathsToRepair.size > 0 || repairErrors.length > 0,
+    audit.layouts,
   );
   if (!canContinue) {
     onProgress?.(`Update cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
