@@ -283,7 +283,6 @@ const PENDING_CHUNK_REPAIR = "pending-chunk-repair";
 
 /** Keep ownership of every stored path until its replacement or removal succeeds. */
 async function reconcileHashesWithStoredPoints(
-  projectPath: string,
   collection: string,
   hashes: Map<string, string>,
   hasExistingData: boolean,
@@ -306,13 +305,7 @@ async function reconcileHashesWithStoredPoints(
   } else {
     hashes.clear();
   }
-  if (pending.size > 0) {
-    // Glob can return an empty walk for an unavailable checkout. Do not adopt
-    // orphan points for deletion, even in a checkpoint, on that evidence.
-    await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
-    if (!(await fsp.stat(projectPath)).isDirectory()) throw new Error(`Cannot reconcile chunks: ${projectPath} is not a directory`);
-    for (const relativePath of pending) hashes.set(relativePath, PENDING_CHUNK_REPAIR);
-  }
+  for (const relativePath of pending) hashes.set(relativePath, PENDING_CHUNK_REPAIR);
   return pending;
 }
 
@@ -1010,6 +1003,10 @@ export async function getIndexableFiles(
     for (const r of detected) if (r) kept.push(r);
   }
 
+  // Glob can return an empty or partial walk if the checkout disappears.
+  // Verify the source after discovery, before its absence can authorize removals.
+  await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
+  if (!(await fsp.stat(projectPath)).isDirectory()) throw new Error(`Cannot enumerate files: ${projectPath} is not a directory`);
   return kept;
 }
 
@@ -1106,7 +1103,7 @@ async function indexProjectLocked(
   }
   const hasExistingData = existingInfo !== null && existingInfo.pointsCount > 0;
 
-  const pathsToRepair = await reconcileHashesWithStoredPoints(resolvedPath, collection, hashes, hasExistingData);
+  const pathsToRepair = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData);
   if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
@@ -1151,6 +1148,17 @@ async function indexProjectLocked(
     }
   }
 
+  // ── Phase 1: Scan and chunk files ──
+  progress.phase = "scanning files";
+  const files = await getIndexableFiles(
+    resolvedPath,
+    extraExtensions,
+    effectiveExtensionMap,
+  );
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
+  }
+
   // Persist the profile before the first vector write. A crash between an
   // upsert and the first batch checkpoint must not leave unprofiled new points.
   await saveProjectMetadata(
@@ -1161,14 +1169,6 @@ async function indexProjectLocked(
     hashes,
     "in-progress",
     effectiveProfile,
-  );
-
-  // ── Phase 1: Scan and chunk files ──
-  progress.phase = "scanning files";
-  const files = await getIndexableFiles(
-    resolvedPath,
-    extraExtensions,
-    effectiveExtensionMap,
   );
   if (files.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1633,7 +1633,7 @@ export async function updateProjectIndex(
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
-  const pathsToRepair = await reconcileHashesWithStoredPoints(resolvedPath, collection, hashes, true);
+  const pathsToRepair = await reconcileHashesWithStoredPoints(collection, hashes, true);
   if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
   }
@@ -1652,6 +1652,17 @@ export async function updateProjectIndex(
   const effectiveDocumentText = documentTextProfile(effectiveProfile);
   await ensureEffectiveEmbeddingReady(effectiveProfile, onProgress);
 
+  // ── Phase 1: Scan files and identify changes ──
+  progress.phase = "scanning for changes";
+  const currentFiles = await getIndexableFiles(
+    resolvedPath,
+    extraExtensions,
+    effectiveExtensionMap,
+  );
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
+  }
+
   await saveProjectMetadata(
     collection,
     resolvedPath,
@@ -1660,14 +1671,6 @@ export async function updateProjectIndex(
     hashes,
     "in-progress",
     effectiveProfile,
-  );
-
-  // ── Phase 1: Scan files and identify changes ──
-  progress.phase = "scanning for changes";
-  const currentFiles = await getIndexableFiles(
-    resolvedPath,
-    extraExtensions,
-    effectiveExtensionMap,
   );
   if (currentFiles.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();

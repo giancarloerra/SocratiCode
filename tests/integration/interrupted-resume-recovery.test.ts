@@ -20,7 +20,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { unlinkSync } from "node:fs";
+import { renameSync, unlinkSync } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -357,15 +357,18 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it("preserves orphaned points when the project root is unavailable and cleans them when it is genuinely empty", async () => {
+  it.each(["before indexing", "before file discovery"])("preserves orphaned points if the root goes offline %s, then cleans a genuinely empty root", async (when) => {
     const project = path.join(root, "offline");
     const collection = collectionName(projectIdFromPath(project));
     try {
       await writeFiles(project, { "gone.txt": "stored content" });
       await indexProject(project);
       await deleteProjectMetadata(collection);
-      await fsp.rename(project, path.join(root, "detached"));
-      await expect(updateProjectIndex(project)).rejects.toThrow(/ENOENT/);
+      const detach = () => renameSync(project, path.join(root, "detached"));
+      if (when === "before indexing") detach();
+      await expect(updateProjectIndex(project, message => {
+        if (when === "before file discovery" && message.startsWith("Existing index found")) detach();
+      })).rejects.toThrow(/ENOENT/);
       expect(await listIndexedFilePaths(collection)).toContain("gone.txt");
       expect(await loadProjectHashes(collection)).toBeNull();
 
