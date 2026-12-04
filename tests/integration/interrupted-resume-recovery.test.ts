@@ -515,6 +515,164 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each([indexProject, updateProjectIndex])("preserves stored-only chunks until replacement points have landed through %p", async run => {
+    const project = path.join(root, "replace-stored-only");
+    try {
+      const text = "short replacement";
+      const { collection, points, kept } = await seedMixedFile(project, text);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture metadata missing");
+      hashes.delete("changed.txt");
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      const original = await points("changed.txt");
+      vi.mocked(generateEmbeddings).mockRejectedValueOnce(new Error("embedding unavailable"));
+      await expect(run(project)).rejects.toThrow(/embedding unavailable/);
+      expect(await points("changed.txt")).toEqual(original);
+      expect((await loadProjectHashes(collection))?.has("changed.txt")).toBe(false);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+
+      const read = fsp.readFile.bind(fsp);
+      const unavailable = vi.spyOn(fsp, "readFile").mockImplementation((file, ...args) => {
+        if (String(file) === path.join(project, "changed.txt")) return Promise.reject(new Error("next read failed"));
+        return read(file, ...args);
+      });
+      try {
+        await expect(run(project)).rejects.toThrow(/next read failed/);
+      } finally {
+        unavailable.mockRestore();
+      }
+      expect(await points("changed.txt")).toEqual(original);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await run(project);
+      const restored = await points("changed.txt");
+      expect(restored).toHaveLength(1);
+      expect(restored[0].payload?.contentHash).toBe(hashContent(text));
+      expect(await points("kept.txt")).toEqual(kept);
+      expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent(text));
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("resumes a stored-only replacement after an applied write and prunes obsolete IDs across pages", async () => {
+    const project = path.join(root, "paged-replacement");
+    const file = "changed.txt";
+    const text = "replacement";
+    try {
+      const { collection, points, current, kept } = await seedMixedFile(project, text);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      const vector = current[0].vector;
+      if (!hashes || !profile || !vector) throw new Error("Fixture point or metadata missing");
+      hashes.delete(file);
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      const client = getClient();
+      // The old IDs include points carrying the current file hash. A hash-only
+      // delete would retain them, and a single scroll page would miss the tail.
+      const extras = Array.from({ length: 1001 }, (_, i) => ({
+        id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+        vector, payload: { relativePath: file, contentHash: hashContent(text) },
+      }));
+      for (let i = 0; i < extras.length; i += 100) {
+        await client.upsert(collection, { wait: true, points: extras.slice(i, i + 100) });
+      }
+      const apply = client.upsert.bind(client);
+      const write = vi.spyOn(client, "upsert").mockImplementation(async (name, request) => {
+        const result = await apply(name, request);
+        if (name === collection) expect(requestCancellation(project)).toBe(true);
+        return result;
+      });
+      try {
+        expect((await updateProjectIndex(project)).cancelled).toBe(true);
+      } finally {
+        write.mockRestore();
+      }
+      const count = async () => (await client.count(collection, {
+        filter: { must: [{ key: "relativePath", match: { value: file } }] }, exact: true,
+      })).count;
+      expect(await count()).toBeGreaterThan(1001);
+      expect((await loadProjectHashes(collection))?.has(file)).toBe(false);
+      await updateProjectIndex(project);
+      expect(await count()).toBe(1);
+      expect(await points(file)).toEqual(current);
+      expect(await points("kept.txt")).toEqual(kept);
+
+      // An empty source legitimately has no replacement chunks to upsert.
+      const after = await loadProjectHashes(collection);
+      if (!after) throw new Error("Repaired file metadata missing");
+      after.delete(file);
+      await saveProjectMetadata(collection, project, 1, 1, after, "completed", profile);
+      await fsp.writeFile(path.join(project, file), "");
+      await indexProject(project);
+      expect(await count()).toBe(0);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent(""));
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("retains files restored under the same root after discovery through %p", async run => {
+    const project = path.join(root, "restore-subtree");
+    const item = path.join("moved", "orphan.txt");
+    const tracked = path.join("moved", "tracked.txt");
+    const other = path.join(root, "elsewhere");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { [item]: "stored only", [tracked]: "tracked", "removed.txt": "really removed" });
+      await indexProject(project);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture metadata missing");
+      hashes.delete(item);
+      await saveProjectMetadata(collection, project, 2, 2, hashes, "completed", profile);
+      await fsp.unlink(path.join(project, "removed.txt"));
+      await fsp.rename(path.join(project, "moved"), other);
+      let restored = false;
+      await expect(run(project, message => {
+        if (!restored && /^Found \d+ indexable files/.test(message)) {
+          restored = true;
+          renameSync(other, path.join(project, "moved"));
+        }
+      })).rejects.toThrow(/indexable again|returned after discovery/);
+      expect(restored).toBe(true);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set([item, tracked]));
+      expect((await loadProjectHashes(collection))?.has(item)).toBe(false);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await run(project);
+      expect((await loadProjectHashes(collection))?.get(item)).toBe(hashContent("stored only"));
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("still removes excluded descendants when a directory is replaced by a directory symlink", async () => {
+    const project = path.join(root, "link-checkout");
+    const collection = collectionName(projectIdFromPath(project));
+    const relative = path.join("nested", "runner");
+    const moved = path.join(root, "outside");
+    try {
+      await writeFiles(project, { [relative]: "#!/usr/bin/env bash\necho ready\n" });
+      await indexProject(project);
+      expect(await listIndexedFilePaths(collection)).toContain(relative);
+      await fsp.rename(path.join(project, "nested"), moved);
+      await fsp.symlink(moved, path.join(project, "nested"), "junction");
+      const opened = vi.spyOn(fsp, "open");
+      try {
+        await updateProjectIndex(project);
+        expect(opened.mock.calls.some(([file]) => String(file) === path.join(project, relative))).toBe(false);
+      } finally {
+        opened.mockRestore();
+      }
+      expect(await listIndexedFilePaths(collection)).not.toContain(relative);
+      expect((await loadProjectHashes(collection))?.has(relative)).toBe(false);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it.each([indexProject, updateProjectIndex])("keeps tracked and stored-only files when discovery loses access through %p", async (run) => {
     const project = path.join(root, "partial-discovery");
     const collection = collectionName(projectIdFromPath(project));

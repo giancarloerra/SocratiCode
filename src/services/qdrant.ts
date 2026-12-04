@@ -663,13 +663,9 @@ export async function removeProjectReclamationEntry(
  * entire path-to-hash map, in the metadata collection — so an unprojected read
  * scales with the stored data rather than with the number of points.
  */
-async function scrollPayloadFields(
-  collName: string,
-  fields: string[],
-  label: string,
-  pageSize: number,
-  visit: (payload: Record<string, unknown> | null | undefined) => void,
-): Promise<void> {
+async function* scrollPointPages(
+  collName: string, fields: string[] | false, label: string, pageSize: number, relativePath?: string,
+) {
   const qdrant = getClient();
   let offset: string | number | Record<string, unknown> | undefined | null;
 
@@ -678,20 +674,32 @@ async function scrollPayloadFields(
       () =>
         qdrant.scroll(collName, {
           limit: pageSize,
-          with_payload: { include: fields },
+          with_payload: fields === false ? false : { include: fields },
+          ...(relativePath === undefined ? {} : { filter: { must: [{ key: "relativePath", match: { value: relativePath } }] } }),
           with_vector: false,
           ...(offset === undefined || offset === null ? {} : { offset }),
         }),
       label,
     );
-    for (const point of page.points) visit(point.payload);
-
     const next = page.next_page_offset;
     if (next !== undefined && next !== null && JSON.stringify(next) === JSON.stringify(offset)) {
       throw new Error(`${label}: cursor did not advance during scroll of ${collName}`);
     }
+    yield page.points;
     offset = next;
   } while (offset !== undefined && offset !== null);
+}
+
+async function scrollPayloadFields(
+  collName: string,
+  fields: string[],
+  label: string,
+  pageSize: number,
+  visit: (payload: Record<string, unknown> | null | undefined) => void,
+): Promise<void> {
+  for await (const points of scrollPointPages(collName, fields, label, pageSize)) {
+    for (const point of points) visit(point.payload);
+  }
 }
 
 /** List all codebase, codegraph, and context artifact entries.
@@ -860,7 +868,7 @@ export async function upsertPreEmbeddedChunks(
     try {
       await withRetry(
         async () => {
-          if (!ownsLock || ownsLock()) await qdrant.upsert(collectionName, { points: batch });
+          if (!ownsLock || ownsLock()) await qdrant.upsert(collectionName, { points: batch, wait: true });
         },
         batchLabel,
       );
@@ -874,7 +882,7 @@ export async function upsertPreEmbeddedChunks(
       for (const point of batch) {
         if (ownsLock && !ownsLock()) return;
         try {
-          await qdrant.upsert(collectionName, { points: [point] });
+          await qdrant.upsert(collectionName, { points: [point], wait: true });
         } catch (pointErr) {
           skipped++;
           const filePath = point.payload?.relativePath ?? point.payload?.filePath ?? point.id;
@@ -917,8 +925,16 @@ export function deleteFileChunks(collectionName: string, relativePath: string, w
 export async function deleteFileChunks(
   collectionName: string, relativePath: string, waitForCompletion = false, canDelete?: () => boolean, verifySource?: () => Promise<void>,
 ): Promise<boolean | undefined> {
+  const deleted = await removeFilePoints(collectionName, relativePath, waitForCompletion, canDelete, verifySource);
+  return canDelete ? deleted : undefined;
+}
+
+async function removeFilePoints(
+  collectionName: string, relativePath: string, waitForCompletion: boolean,
+  canDelete?: () => boolean, verifySource?: () => Promise<void>, ids?: (string | number)[],
+): Promise<boolean> {
   const qdrant = getClient();
-  logger.info("Deleting file chunks", { collection: collectionName, relativePath });
+  logger.info(ids ? "Deleting superseded file chunks" : "Deleting file chunks", { collection: collectionName, relativePath });
   // A changed checkout invalidates the census. Keep that failure outside
   // the transport retry loop and recheck before retiring the manifest entry.
   const verify = verifySource && (async () => {
@@ -928,12 +944,27 @@ export async function deleteFileChunks(
     if (canDelete && !canDelete()) return false;
     await qdrant.delete(collectionName, {
       ...(waitForCompletion ? { wait: true } : {}),
-      filter: { must: [{ key: "relativePath", match: { value: relativePath } }] },
+      filter: { must: [{ key: "relativePath", match: { value: relativePath } }, ...(ids ? [{ has_id: ids }] : [])] },
     });
     return true;
   }, "Qdrant delete chunks", MAX_RETRIES, verify);
   if (deleted && verify) await verify();
-  return canDelete ? deleted : undefined;
+  return deleted;
+}
+
+/** Retire old IDs only after all replacement points have been stored. */
+export async function pruneSupersededFileChunks(
+  collection: string, relativePath: string, currentIds: ReadonlySet<string>,
+  canDelete: () => boolean, verifySource: () => Promise<void>,
+): Promise<boolean> {
+  if (!canDelete()) return false;
+  if (currentIds.size === 0) return removeFilePoints(collection, relativePath, true, canDelete, verifySource);
+  for await (const points of scrollPointPages(collection, false, "List stored file chunk IDs", 1000, relativePath)) {
+    if (!canDelete()) return false;
+    const ids = points.map(point => point.id).filter(id => !currentIds.has(String(id)));
+    if (ids.length && !await removeFilePoints(collection, relativePath, true, canDelete, verifySource, ids)) return false;
+  }
+  return canDelete();
 }
 
 /** Hybrid search: combines dense semantic search with BM25 lexical search via RRF fusion.

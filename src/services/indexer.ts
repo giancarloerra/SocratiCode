@@ -61,6 +61,7 @@ import {
   loadIndexingStatus,
   loadProjectEffectiveProfile,
   loadProjectHashes,
+  pruneSupersededFileChunks,
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
 } from "./qdrant.js";
@@ -959,6 +960,43 @@ function chunkByLines(
   return chunks;
 }
 
+class DeferredFileRemoval extends Error {}
+
+async function removeAbsentFiles(
+  collection: string, hashes: Map<string, string>, pending: Set<string>, current: ReadonlySet<string>,
+  waitForCompletion: boolean, canDelete: () => boolean, verifyRemoval: (file: string) => Promise<void>,
+  repairErrors: string[], deferred: Set<string>,
+): Promise<string[]> {
+  const removed: string[] = [];
+  for (const file of hashes.keys()) {
+    if (current.has(file)) continue;
+    try {
+      if (!await deleteFileChunks(collection, file, waitForCompletion || pending.has(file), canDelete, () => verifyRemoval(file))) break;
+    } catch (error) {
+      if (!(error instanceof DeferredFileRemoval)) throw error;
+      deferred.add(file);
+      repairErrors.push(error.message);
+      continue;
+    }
+    hashes.delete(file);
+    pending.delete(file);
+    removed.push(file);
+  }
+  return removed;
+}
+
+async function finishStoredOnlyReplacements(
+  collection: string, batch: { relativePath: string; chunks: FileChunk[] }[], hashes: ReadonlyMap<string, string>,
+  canDelete: () => boolean, verifyRoot: () => Promise<void>,
+): Promise<boolean> {
+  for (const file of batch) {
+    if (hashes.get(file.relativePath) !== STORED_ONLY_CHUNK_REPAIR) continue;
+    const currentIds = new Set(file.chunks.map(chunk => chunk.id));
+    if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifyRoot)) return false;
+  }
+  return true;
+}
+
 /** Get all indexable files in a project directory */
 export async function getIndexableFiles(
   projectPath: string,
@@ -983,6 +1021,12 @@ async function discoverIndexableFiles(
   }
   const ig = createIgnoreFilter(projectPath);
   const includeDot = (process.env.INCLUDE_DOT_FILES ?? "false").toLowerCase() === "true";
+  function withinDiscoveryScope(file: string) {
+    const parts = file.split(path.sep).join("/").split("/");
+    // Stored keys need the same canonical, project-relative form emitted by glob.
+    if (path.parse(file).root || parts.some(part => !part || part === "." || part === "..")) return false;
+    return (includeDot || !parts.some(part => part.startsWith("."))) && !shouldIgnore(ig, file);
+  }
   // Glob treats an unreadable directory as empty. Remember actual read failures
   // so an omitted stored path cannot be retired on the strength of that walk.
   const failures = new Map<string, Error>();
@@ -1059,7 +1103,7 @@ async function discoverIndexableFiles(
     const found = new Set(kept);
     for (const rel of indexedPaths) {
       const file = path.normalize(rel);
-      if (found.has(rel) || shouldIgnore(ig, rel) || (!includeDot && file.split(path.sep).some(part => part.startsWith(".")))) continue;
+      if (found.has(rel) || !withinDiscoveryScope(rel)) continue;
       const name = path.basename(file);
       if (!isIndexableFile(name, extraExts, extensionLanguageMap) && !(detectionEnabled && path.extname(name) === "")) continue;
       for (let entry = file; entry !== path.dirname(entry); entry = path.dirname(entry)) {
@@ -1075,7 +1119,40 @@ async function discoverIndexableFiles(
   // Keep inaccessible indexed paths in the census. Neither read nor delete
   // them until a subsequent scan can establish their eligibility.
   for (const file of unavailable) kept.push(file);
-  return { files: kept, unavailable, errors, verifyRoot };
+  async function verifyRemoval(file: string, maxBytes: number) {
+    const absolute = path.join(projectPath, file);
+    // The policy for the scan is fixed. Its files and directories can return
+    // independently of the root between enumeration and a deletion request.
+    async function isIndexableNow() {
+      if (!withinDiscoveryScope(file)) return false;
+      // The leading globstar in **/* does not traverse directory symlinks.
+      // Check from the root before inspecting the target or reading its head.
+      let parent = projectPath;
+      for (const part of path.normalize(file).split(path.sep).slice(0, -1)) {
+        parent = path.join(parent, part);
+        if ((await fsp.lstat(parent)).isSymbolicLink()) return false;
+      }
+      const stat = await fsp.stat(absolute);
+      if (!stat.isFile() || stat.size > maxBytes) return false;
+      const name = path.basename(file);
+      if (!isIndexableFile(name, extraExts, extensionLanguageMap)) {
+        if (!detectionEnabled || path.extname(name) !== "" || !await resolveExtensionlessExtensionStrict(absolute)) return false;
+      }
+      return true;
+    }
+    let indexable = false;
+    try {
+      indexable = await isIndexableNow();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw new DeferredFileRemoval(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    await verifyRoot();
+    if (indexable) throw new DeferredFileRemoval(`${file} is indexable again after discovery; a fresh scan is required`);
+  }
+  return { files: kept, unavailable, errors, verifyRoot, verifyRemoval };
 }
 
 /** Why an index must not start, or null; an uninspectable barrier is a reason too. */
@@ -1221,7 +1298,7 @@ async function indexProjectLocked(
 
   // ── Phase 1: Scan and chunk files ──
   progress.phase = "scanning files";
-  const { files, unavailable, errors: discoveryErrors, verifyRoot } = await discoverIndexableFiles(
+  const { files, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
     resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(),
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
@@ -1309,7 +1386,7 @@ async function indexProjectLocked(
     // Delete old chunks for changed files
     progress.phase = "cleaning stale chunks";
     for (const file of chunkedFiles) {
-      if (hashes.has(file.relativePath)) {
+      if (hashes.has(file.relativePath) && hashes.get(file.relativePath) !== STORED_ONLY_CHUNK_REPAIR) {
         const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target) || pathsToRepair.has(file.relativePath), canDelete, verifyRoot);
         if (!deleted) break;
       }
@@ -1319,14 +1396,8 @@ async function indexProjectLocked(
     const currentFileSet = new Set(
       files.filter((relativePath) => !oversizedFiles.has(relativePath)),
     );
-    for (const filePath of hashes.keys()) {
-      if (!currentFileSet.has(filePath)) {
-        const deleted = await deleteFileChunks(collection, filePath, Boolean(target) || pathsToRepair.has(filePath), canDelete, verifyRoot);
-        if (!deleted) break;
-        hashes.delete(filePath);
-        pathsToRepair.delete(filePath);
-      }
-    }
+    await removeAbsentFiles(collection, hashes, pathsToRepair, currentFileSet, Boolean(target), canDelete,
+      file => verifyRemoval(file, effectiveMaxFileBytes), repairErrors, unavailable);
   }
 
   // ── Phase 2 & 3: Process files in batches (embed → upsert → checkpoint) ──
@@ -1373,6 +1444,7 @@ async function indexProjectLocked(
     }
 
     if (batchChunkData.length === 0) {
+      if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
       for (const file of fileBatch) {
         hashes.set(file.relativePath, file.contentHash);
         pathsToRepair.delete(file.relativePath);
@@ -1439,7 +1511,7 @@ async function indexProjectLocked(
       );
     });
 
-    if (!ownsLock()) break;
+    if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
 
     // Update hashes for this batch's files
     for (const file of fileBatch) {
@@ -1501,7 +1573,7 @@ async function indexProjectLocked(
     hashes,
     effectiveProfile,
     ownsLock,
-    pathsToRepair.size > 0 || unavailable.size > 0,
+    pathsToRepair.size > 0 || repairErrors.length > 0,
   );
   if (!canContinue) {
     onProgress?.(`Indexing cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
@@ -1740,7 +1812,7 @@ export async function updateProjectIndex(
 
   // ── Phase 1: Scan files and identify changes ──
   progress.phase = "scanning for changes";
-  const { files: currentFiles, unavailable, errors: discoveryErrors, verifyRoot } = await discoverIndexableFiles(
+  const { files: currentFiles, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
     resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(),
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
@@ -1841,7 +1913,7 @@ export async function updateProjectIndex(
     // Delete old chunks for updated (not new) files
     progress.phase = "cleaning stale chunks";
     for (const file of changedFiles) {
-      if (!file.isNew) {
+      if (!file.isNew && hashes.get(file.relativePath) !== STORED_ONLY_CHUNK_REPAIR) {
         const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target) || pathsToRepair.has(file.relativePath), canDelete, verifyRoot);
         if (!deleted) break;
       }
@@ -1889,6 +1961,7 @@ export async function updateProjectIndex(
       }
 
       if (batchChunkData.length === 0) {
+        if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
         for (const file of fileBatch) {
           hashes.set(file.relativePath, file.contentHash);
           pathsToRepair.delete(file.relativePath);
@@ -1948,7 +2021,7 @@ export async function updateProjectIndex(
       await target?.assertCurrent();
       await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock);
 
-      if (!ownsLock()) break;
+      if (!await finishStoredOnlyReplacements(collection, fileBatch, hashes, canDelete, verifyRoot) || !ownsLock()) break;
 
       // Update hashes and counts for this batch's files
       for (const file of fileBatch) {
@@ -1979,17 +2052,9 @@ export async function updateProjectIndex(
   // Check for deleted files
   await target?.assertCurrent();
   progress.phase = "removing deleted files";
-  const removedRelPaths: string[] = [];
-  for (const filePath of hashes.keys()) {
-    if (!currentFileSet.has(filePath)) {
-      const deleted = await deleteFileChunks(collection, filePath, Boolean(target) || pathsToRepair.has(filePath), canDelete, verifyRoot);
-      if (!deleted) break;
-      hashes.delete(filePath);
-      pathsToRepair.delete(filePath);
-      removed++;
-      removedRelPaths.push(filePath);
-    }
-  }
+  const removedRelPaths = await removeAbsentFiles(collection, hashes, pathsToRepair, currentFileSet, Boolean(target), canDelete,
+    file => verifyRemoval(file, effectiveMaxFileBytes), repairErrors, unreadableFiles);
+  removed = removedRelPaths.length;
 
   // Same terminal gate as the full index, and it matters more here: the removal
   // loop above deletes chunks, and the batch loop is skipped entirely when
@@ -2021,7 +2086,7 @@ export async function updateProjectIndex(
     hashes,
     effectiveProfile,
     ownsLock,
-    pathsToRepair.size > 0 || unavailable.size > 0,
+    pathsToRepair.size > 0 || repairErrors.length > 0,
   );
   if (!canContinue) {
     onProgress?.(`Update cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
