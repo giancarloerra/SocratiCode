@@ -19,7 +19,7 @@ describe("file deletion completion", () => {
   });
 
   it("preserves the existing request when completion is not requested", async () => {
-    await deleteFileChunks("codebase_fixture", "removed.ts");
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts")).resolves.toBeUndefined();
     expect(deletePoints).toHaveBeenCalledWith("codebase_fixture", {
       filter: { must: [{ key: "relativePath", match: { value: "removed.ts" } }] },
     });
@@ -31,6 +31,16 @@ describe("file deletion completion", () => {
       filter: { must: [{ key: "relativePath", match: { value: "removed.ts" } }] },
       wait: true,
     });
+  });
+
+  it("checks ownership again before retrying a failed deletion", async () => {
+    let ownsLock = true;
+    deletePoints.mockImplementationOnce(async () => {
+      ownsLock = false;
+      throw new Error("connection closed");
+    });
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts", true, () => ownsLock)).resolves.toBe(false);
+    expect(deletePoints).toHaveBeenCalledTimes(1);
   });
 
   it("propagates a failed completion request instead of reporting deletion success", async () => {

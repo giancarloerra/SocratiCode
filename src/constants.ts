@@ -322,6 +322,9 @@ export function hashContent(content: string): string {
   return createHash("sha256").update(content).digest("hex").slice(0, 16);
 }
 
+/** A persisted file hash awaiting replacement. Real hashes are hexadecimal. */
+export const PENDING_CHUNK_REPAIR = "pending-chunk-repair";
+
 // ── File type configuration ─────────────────────────────────────────────
 
 /** Mixed templates parsed structurally; only captured expressions are parsed as Elixir. */

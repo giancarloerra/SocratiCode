@@ -68,6 +68,7 @@ vi.mock("../../src/services/qdrant.js", () => ({
   deleteCollection: vi.fn(async () => undefined),
   deleteFileChunks: vi.fn(async (_collection: string, relativePath: string) => {
     deletedFiles.push(relativePath);
+    return true;
   }),
   deleteProjectMetadata: vi.fn(async () => undefined),
   ensureCollection: vi.fn(async () => {
@@ -227,8 +228,8 @@ describe("code-index effective profile compatibility", () => {
 
     await indexer[method](project, undefined, undefined, gitTarget ? target : undefined);
 
-    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "notes.txt", gitTarget);
-    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget);
+    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "notes.txt", gitTarget, expect.any(Function));
+    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget, expect.any(Function));
   });
 
   it.each(["updateProjectIndex", "indexProject"] as const)("%s reloads another writer's file hashes after acquiring the lock", async (entry) => {

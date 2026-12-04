@@ -281,6 +281,29 @@ describe("indexProject when the lock is lost mid-run", () => {
     expect(savedStatuses).toEqual([]);
   });
 
+  it.each([
+    ["indexProject", "replace"], ["indexProject", "remove"],
+    ["updateProjectIndex", "replace"], ["updateProjectIndex", "remove"],
+  ] as const)("%s starts no second %s deletion after the lock is lost", async (entry, action) => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { getClient } = await import("../../src/services/qdrant.js");
+    const files = ["a.ts", "b.ts"].map((name) => path.join(tmp, name));
+    for (const file of files) await fsp.writeFile(file, "export const value = 1;");
+    await indexer.indexProject(tmp);
+    for (const file of files) {
+      if (action === "remove") await fsp.unlink(file);
+      else await fsp.writeFile(file, "export const value = 2;");
+    }
+    savedStatuses.length = 0;
+    const first = vi.spyOn(getClient(), "delete").mockImplementationOnce(async () => {
+      compromise?.(new Error("lock lost during deletion"));
+      return { status: "completed", operation_id: 1 };
+    });
+    expect((await indexer[entry](tmp)).cancelled).toBe(true);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(savedStatuses).toEqual(["in-progress"]);
+  });
+
   it("stops, and leaves the collection short of completed", async () => {
     const indexer = await import("../../src/services/indexer.js");
     const project = await fsp.mkdtemp(path.join(tmp, "project-"));

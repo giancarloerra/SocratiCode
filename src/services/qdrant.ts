@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { QdrantClient } from "@qdrant/js-client-rest";
-import { QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION } from "../constants.js";
+import { PENDING_CHUNK_REPAIR, QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION } from "../constants.js";
 import type { ArtifactIndexState, CodeGraph, FileChunk, SearchResult } from "../types.js";
 import { getEmbeddingConfig } from "./embedding-config.js";
 import { generateEmbeddings, generateQueryEmbedding, prepareDocumentText } from "./embeddings.js";
@@ -901,19 +901,24 @@ export async function upsertPreEmbeddedChunks(
   }
 }
 
-/** Delete a file's chunks, optionally waiting for application before reporting freshness. */
-export async function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion = false): Promise<void> {
+/** Delete a file's chunks, optionally waiting for application before reporting freshness.
+ * A guarded call returns false if ownership is withdrawn before a request or retry. */
+export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion?: boolean): Promise<undefined>;
+export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion: boolean, canDelete: () => boolean): Promise<boolean>;
+export async function deleteFileChunks(
+  collectionName: string, relativePath: string, waitForCompletion = false, canDelete?: () => boolean,
+): Promise<boolean | undefined> {
   const qdrant = getClient();
   logger.info("Deleting file chunks", { collection: collectionName, relativePath });
-  await withRetry(
-    () => qdrant.delete(collectionName, {
+  const deleted = await withRetry(async () => {
+    if (canDelete && !canDelete()) return false;
+    await qdrant.delete(collectionName, {
       ...(waitForCompletion ? { wait: true } : {}),
-      filter: {
-        must: [{ key: "relativePath", match: { value: relativePath } }],
-      },
-    }),
-    "Qdrant delete chunks",
-  );
+      filter: { must: [{ key: "relativePath", match: { value: relativePath } }] },
+    });
+    return true;
+  }, "Qdrant delete chunks");
+  return canDelete ? deleted : undefined;
 }
 
 /** Hybrid search: combines dense semantic search with BM25 lexical search via RRF fusion.
@@ -1637,6 +1642,13 @@ export async function loadProjectHashes(collName: string): Promise<Map<string, s
   }
 }
 
+// Older writers can mark a run complete while retaining a pending hash for
+// an unreadable file. Check the values only when the serialized map mentions it.
+function statusWithPendingRepairs(status: IndexingStatus, hashes: unknown): IndexingStatus {
+  if (status !== "completed" || typeof hashes !== "string" || !hashes.includes(PENDING_CHUNK_REPAIR)) return status;
+  return Object.values(JSON.parse(hashes)).includes(PENDING_CHUNK_REPAIR) ? "in-progress" : status;
+}
+
 /** Get project metadata (for list display).
  * Returns null if metadata doesn't exist or on any error (logged as warning). */
 export async function getProjectMetadata(collName: string): Promise<ProjectMetadata | null> {
@@ -1648,7 +1660,7 @@ export async function getProjectMetadata(collName: string): Promise<ProjectMetad
       lastIndexedAt: payload?.lastIndexedAt as string,
       filesTotal: (payload?.filesTotal as number) ?? (payload?.filesIndexed as number) ?? 0,
       filesIndexed: (payload?.filesIndexed as number) ?? 0,
-      indexingStatus: (payload?.indexingStatus as IndexingStatus) ?? "completed",
+      indexingStatus: statusWithPendingRepairs((payload.indexingStatus as IndexingStatus) ?? "completed", payload.fileHashes),
       effectiveProfile: profileFromPayload(
         payload as Record<string, unknown> | undefined,
         "code",
@@ -1681,10 +1693,9 @@ export async function loadIndexingStatus(collName: string): Promise<IndexingStat
   const payload = await loadMetadataPayloadReadOnly(collName);
   if (payload === null) return null;
 
-  const status = payload.indexingStatus;
-  // Absent on records written before the field existed; those were complete.
-  if (status === undefined || status === null) return "completed";
-  if (status === "in-progress" || status === "completed") return status;
+  // Records written before the status field existed were complete.
+  const status = payload.indexingStatus ?? "completed";
+  if (status === "in-progress" || status === "completed") return statusWithPendingRepairs(status, payload.fileHashes);
 
   throw new Error(
     `Unrecognised indexingStatus ${JSON.stringify(status)} in metadata for ${collName}. ` +

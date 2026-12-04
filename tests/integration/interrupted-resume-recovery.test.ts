@@ -50,7 +50,7 @@ vi.mock("../../src/services/embeddings.js", async (importOriginal) => {
 
 const { collectionName, projectIdFromPath } = await import("../../src/config.js");
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
-const { hashContent, indexProject, updateProjectIndex } = await import("../../src/services/indexer.js");
+const { hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
 const {
   deleteFileChunks,
@@ -404,6 +404,134 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await writeFiles(project, { "changed.txt": text });
       expect(await updateProjectIndex(project)).toMatchObject({ updated: 1, chunksCreated: 1 });
       expect(await points("changed.txt")).toHaveLength(1);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("keeps tracked and stored-only files when discovery loses access through %p", async (run) => {
+    const project = path.join(root, "partial-discovery");
+    const collection = collectionName(projectIdFromPath(project));
+    const script = "#!/usr/bin/env bash\necho ready\n";
+    const tracked = path.join("dir", "tracked.txt");
+    const orphan = path.join("dir", "nested", "orphan.txt");
+    const excluded = path.join("dir", "excluded.txt");
+    try {
+      await writeFiles(project, { [tracked]: "tracked", [orphan]: "orphan", [excluded]: "exclude on update", runner: script, "dir-other.txt": "gone", neutral: script });
+      await indexProject(project);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture metadata missing");
+      expect(hashes.size).toBe(6);
+      hashes.delete(orphan);
+      hashes.delete("runner");
+      await saveProjectMetadata(collection, project, 4, 4, hashes, "completed", profile);
+      await fsp.writeFile(path.join(project, ".gitignore"), "dir/excluded.txt\n");
+      await fsp.unlink(path.join(project, "dir-other.txt"));
+      await fsp.writeFile(path.join(project, "neutral"), "plain text\n");
+
+      const denied = () => Object.assign(new Error("permission denied"), { code: "EACCES" });
+      const readdir = fsp.readdir.bind(fsp);
+      const open = fsp.open.bind(fsp);
+      const dirRead = vi.spyOn(fsp, "readdir").mockImplementation((dir, ...args) => {
+        if (String(dir) === path.join(project, "dir")) return Promise.reject(denied());
+        return readdir(dir, ...args);
+      });
+      const fileOpen = vi.spyOn(fsp, "open").mockImplementation((file, ...args) => {
+        if (String(file) === path.join(project, "runner")) return Promise.reject(denied());
+        return open(file, ...args);
+      });
+      try {
+        await expect(run(project)).rejects.toThrow(/permission denied/i);
+      } finally {
+        fileOpen.mockRestore();
+        dirRead.mockRestore();
+      }
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set([tracked, orphan, "runner"]));
+      expect((await loadProjectHashes(collection))?.get(tracked)).toBe(hashContent("tracked"));
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await run(project);
+      expect(await loadProjectHashes(collection)).toEqual(new Map([
+        [tracked, hashContent("tracked")], [orphan, hashContent("orphan")], ["runner", hashContent(script)],
+      ]));
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("retains a stored path when the directory entry gives no type and its stat fails", async () => {
+    const project = path.join(root, "unknown-entry");
+    const file = "item.txt";
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { [file]: "retained" });
+      await indexProject(project);
+      const read = fsp.readdir.bind(fsp);
+      const stat = fsp.lstat.bind(fsp);
+      const readdir = vi.spyOn(fsp, "readdir").mockImplementation(async (dir, ...args) => {
+        const entries = await read(dir, ...args);
+        if (String(dir) === project) {
+          for (const entry of entries) {
+            if (entry.name === file) entry.isFile = () => false;
+          }
+        }
+        return entries;
+      });
+      const lstat = vi.spyOn(fsp, "lstat").mockImplementation((entry, ...args) => {
+        if (String(entry) === path.join(project, file)) throw Object.assign(new Error("stat failed"), { code: "EIO" });
+        return stat(entry, ...args);
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/stat failed/);
+      } finally {
+        readdir.mockRestore();
+        lstat.mockRestore();
+      }
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set([file]));
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await updateProjectIndex(project);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("leaves other stored paths untouched after an applied Qdrant deletion is cancelled through %p", async (run) => {
+    const project = path.join(root, "cancel-removal");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { "a.txt": "first", "b.txt": "second", "kept.txt": "keep" });
+      await indexProject(project);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture metadata missing");
+      for (const file of ["a.txt", "b.txt"]) {
+        hashes.delete(file);
+        await fsp.unlink(path.join(project, file));
+      }
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      const client = getClient();
+      const deletePoints = client.delete.bind(client);
+      const deletion = vi.spyOn(client, "delete").mockImplementationOnce(async (name, request) => {
+        const applied = await deletePoints(name, request);
+        expect(applied.status).toBe("completed");
+        expect(requestCancellation(project)).toBe(true);
+        return applied;
+      });
+      try {
+        expect((await run(project)).cancelled).toBe(true);
+        expect(deletion).toHaveBeenCalledTimes(1);
+      } finally {
+        deletion.mockRestore();
+      }
+      const remaining = await listIndexedFilePaths(collection);
+      expect(remaining.size).toBe(2);
+      expect(remaining.has("kept.txt")).toBe(true);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await run(project);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set(["kept.txt"]));
       expect(await loadIndexingStatus(collection)).toBe("completed");
     } finally {
       await cleanupTestCollections(project);
