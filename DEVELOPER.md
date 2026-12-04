@@ -475,7 +475,9 @@ When `codebase_update` is called:
 4. Return delta: { added, updated, removed, chunksCreated, cancelled }
 ```
 
-Each writer reloads file hashes after it acquires the project’s index lock. For an existing nonempty index, both indexing entry points page through the stored paths and file hashes, up to 1,000 points per request. This check reads neither chunk text nor vectors. When a file contains obsolete chunks, its hash is omitted from the checkpoint until its replacement chunks have been written. A subsequent update can therefore finish an interrupted repair. Healthy files keep their embeddings.
+Each writer reloads file hashes after it acquires the project’s index lock. For an existing nonempty index, both indexing entry points read the stored paths and file hashes in pages of up to 1,000 points. Healthy files keep their embeddings.
+
+An in-progress checkpoint records `pending-chunk-repair` for each file whose stored chunks need replacement. Once the replacement finishes, the checkpoint records the verified file hash. Older writers also recognize the pending entry as changed and can remove its points if the file has disappeared. If a repair file cannot be read or chunked, the updater processes other files and deletions, leaves the repair pending, and reports the error. The next update retries that file.
 
 ---
 

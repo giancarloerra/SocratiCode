@@ -20,6 +20,7 @@
  */
 
 import { execFileSync } from "node:child_process";
+import { unlinkSync } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -53,9 +54,12 @@ const { hashContent, indexProject, updateProjectIndex } = await import("../../sr
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
 const {
   deleteFileChunks,
+  deleteProjectMetadata,
   getClient,
   getCollectionInfo,
+  getProjectMetadata,
   listIndexedFilePaths,
+  loadIndexingStatus,
   loadProjectEffectiveProfile,
   loadProjectHashes,
   saveProjectMetadata,
@@ -304,7 +308,11 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         partialWrite.mockRestore();
       }
       expect(await points("changed.txt")).toHaveLength(1);
-      expect((await loadProjectHashes(collection))?.has("changed.txt")).toBe(false);
+      // Released writers use key presence to find deleted files and a truthy,
+      // nonmatching hash to replace all points for a file still on disk.
+      const pending = (await loadProjectHashes(collection))?.get("changed.txt");
+      expect(pending).toBeTruthy();
+      expect(pending).not.toBe(hashContent(text));
 
       if (fileState === "removed") {
         await fsp.unlink(path.join(project, "changed.txt"));
@@ -315,6 +323,85 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         expect(await points("changed.txt")).toEqual(current);
       }
       expect(await points("kept.txt")).toEqual(kept);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([
+    ["completed", indexProject], ["completed", updateProjectIndex],
+    ["absent", indexProject], ["absent", updateProjectIndex],
+  ] as const)("removes orphaned points with %s metadata through %p", async (metadata, run) => {
+    const project = path.join(root, "orphan");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { "kept.txt": "keep me", "gone.txt": "obsolete content" });
+      await indexProject(project);
+      if (metadata === "absent") {
+        await deleteProjectMetadata(collection);
+        expect(await loadIndexingStatus(collection)).toBeNull();
+      } else {
+        const hashes = await loadProjectHashes(collection);
+        const profile = await loadProjectEffectiveProfile(collection);
+        if (!hashes || !profile) throw new Error("Fixture metadata missing");
+        hashes.delete("gone.txt");
+        await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      }
+      await fsp.unlink(path.join(project, "gone.txt"));
+      expect(await listIndexedFilePaths(collection)).toContain("gone.txt");
+      await run(project);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set(["kept.txt"]));
+      expect(await loadProjectHashes(collection)).toEqual(new Map([["kept.txt", hashContent("keep me")]]));
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("preserves orphaned points when the project root is unavailable and cleans them when it is genuinely empty", async () => {
+    const project = path.join(root, "offline");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { "gone.txt": "stored content" });
+      await indexProject(project);
+      await deleteProjectMetadata(collection);
+      await fsp.rename(project, path.join(root, "detached"));
+      await expect(updateProjectIndex(project)).rejects.toThrow(/ENOENT/);
+      expect(await listIndexedFilePaths(collection)).toContain("gone.txt");
+      expect(await loadProjectHashes(collection)).toBeNull();
+
+      await fsp.mkdir(project);
+      await updateProjectIndex(project);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set());
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("cleans unrelated deletions when a repair file cannot be read through %p", async (run) => {
+    const project = path.join(root, "unreadable");
+    try {
+      await writeFiles(project, { "removed.txt": "remove these chunks" });
+      const text = "current source";
+      const { collection, points, kept } = await seedMixedFile(project, text);
+      await fsp.unlink(path.join(project, "removed.txt"));
+      // Lose the repair file after discovery, before its stat/read. The OS
+      // returns an actual read error regardless of test user or platform.
+      await expect(run(project, message => {
+        if (/^Found \d+ indexable files/.test(message)) unlinkSync(path.join(project, "changed.txt"));
+      })).rejects.toThrow(/changed\.txt/);
+      expect(await points("removed.txt")).toHaveLength(0);
+      expect(await points("kept.txt")).toEqual(kept);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      expect((await getProjectMetadata(collection))?.filesIndexed).toBe(1);
+      const manifest = await loadProjectHashes(collection);
+      expect(manifest?.has("removed.txt")).toBe(false);
+      expect(manifest?.get("changed.txt")).toBeTruthy();
+      expect(manifest?.get("changed.txt")).not.toBe(hashContent(text));
+
+      await writeFiles(project, { "changed.txt": text });
+      expect(await updateProjectIndex(project)).toMatchObject({ updated: 1, chunksCreated: 1 });
+      expect(await points("changed.txt")).toHaveLength(1);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
     } finally {
       await cleanupTestCollections(project);
     }
