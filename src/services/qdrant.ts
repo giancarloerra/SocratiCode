@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { QdrantClient } from "@qdrant/js-client-rest";
-import { PENDING_CHUNK_REPAIR, QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION } from "../constants.js";
+import { PENDING_CHUNK_REPAIR, QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION, STORED_ONLY_CHUNK_REPAIR } from "../constants.js";
 import type { ArtifactIndexState, CodeGraph, FileChunk, SearchResult } from "../types.js";
 import { getEmbeddingConfig } from "./embedding-config.js";
 import { generateEmbeddings, generateQueryEmbedding, prepareDocumentText } from "./embeddings.js";
@@ -817,7 +817,9 @@ const MAX_BM25_TEXT_CHARS = 32_000; // ~32KB
  * previous chunks deleted before this call, so recording it as indexed after a
  * partial failure strands it at zero chunks with a content hash that suppresses
  * every future re-index. Throwing leaves stored hashes and earlier checkpoints
- * untouched, so the next index or update retries the file naturally. */
+ * untouched, so the next index or update retries the file naturally.
+ * A caller with an index lock checks that same guard after the await and
+ * checkpoints only while it still owns the lock. */
 export async function upsertPreEmbeddedChunks(
   collectionName: string,
   points: Array<{
@@ -826,6 +828,7 @@ export async function upsertPreEmbeddedChunks(
     bm25Text: string;
     payload: Record<string, unknown>;
   }>,
+  ownsLock?: () => boolean,
 ): Promise<void> {
   if (points.length === 0) return;
 
@@ -849,11 +852,14 @@ export async function upsertPreEmbeddedChunks(
 
   // Upsert in batches of 100, with per-point fallback on failure
   for (let i = 0; i < namedPoints.length; i += 100) {
+    if (ownsLock && !ownsLock()) return;
     const batch = namedPoints.slice(i, i + 100);
     const batchLabel = `Qdrant upsert batch ${Math.floor(i / 100) + 1}`;
     try {
       await withRetry(
-        () => qdrant.upsert(collectionName, { points: batch }),
+        async () => {
+          if (!ownsLock || ownsLock()) await qdrant.upsert(collectionName, { points: batch });
+        },
         batchLabel,
       );
     } catch (batchErr) {
@@ -864,6 +870,7 @@ export async function upsertPreEmbeddedChunks(
       });
       let skipped = 0;
       for (const point of batch) {
+        if (ownsLock && !ownsLock()) return;
         try {
           await qdrant.upsert(collectionName, { points: [point] });
         } catch (pointErr) {
@@ -1556,7 +1563,7 @@ function profileFromPayload(
   return parseEffectiveIndexProfile(parsed, kind);
 }
 
-/** Save project metadata and file hashes to Qdrant */
+/** Save project metadata and file hashes while the calling writer still owns its lock. */
 export async function saveProjectMetadata(
   collName: string,
   projectPath: string,
@@ -1565,17 +1572,23 @@ export async function saveProjectMetadata(
   fileHashes: Map<string, string>,
   indexingStatus: IndexingStatus,
   effectiveProfile: EffectiveIndexProfile,
+  ownsLock?: () => boolean,
 ): Promise<void> {
+  if (ownsLock && !ownsLock()) return;
   await ensureMetadataCollection();
   const qdrant = getClient();
   const id = metadataPointId(collName);
   const ownership = await localOwnershipPayload(collName, projectPath);
 
   const hashObj: Record<string, string> = {};
-  for (const [k, v] of fileHashes) {
-    hashObj[k] = v;
+  for (const [file, hash] of fileHashes) {
+    // Older writers treat a missing file in this list as a deletion. A
+    // stored-only file is already recoverable from its points on the next scan.
+    if (hash !== STORED_ONLY_CHUNK_REPAIR) hashObj[file] = hash;
   }
 
+  // Ownership can change while the metadata and ownership records are read.
+  if (ownsLock && !ownsLock()) return;
   await qdrant.upsert(METADATA_COLLECTION, {
     points: [
       {

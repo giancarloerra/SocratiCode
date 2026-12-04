@@ -139,6 +139,7 @@ let fireDuringGraphRebuild = false;
 vi.mock("../../src/services/code-graph.js", () => ({
   ensureDynamicLanguages: vi.fn(),
   getAstGrepLang: vi.fn(() => null),
+  shouldRebuildGraph: vi.fn(async () => ({ rebuild: true, graphExists: true, reason: "graph input changed" })),
   rebuildGraph: vi.fn(async () => {
     if (fireDuringGraphRebuild) {
       fireDuringGraphRebuild = false;
@@ -304,6 +305,36 @@ describe("indexProject when the lock is lost mid-run", () => {
     expect(savedStatuses).toEqual(["in-progress"]);
   });
 
+  it.each(["indexProject", "updateProjectIndex"] as const)("%s preserves the successor's checkpoint after an in-flight chunk upsert", async entry => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { acquireProjectLock, holdsProjectLock, releaseProjectLock } = await import("../../src/services/lock.js");
+    const { getClient } = await import("../../src/services/qdrant.js");
+    const file = path.join(tmp, "a.ts");
+    await fsp.writeFile(file, "export const a = 1;");
+    await indexer.indexProject(tmp);
+    await fsp.writeFile(file, "export const a = 2;");
+    const client = getClient();
+    const apply = client.upsert.bind(client);
+    savedStatuses.length = 0;
+    vi.spyOn(client, "upsert").mockImplementation(async (name, request) => {
+      const result = await apply(name, request);
+      if (request.points.some(point => point.payload?.relativePath === "a.ts")) {
+        compromise?.(new Error("lock lost during chunk upsert"));
+        expect(await acquireProjectLock(tmp, "index", undefined, { reentrant: false })).toBe(true);
+        lastMetadata = { ...lastMetadata, lastIndexedAt: "successor checkpoint" };
+      }
+      return result;
+    });
+    expect((await indexer[entry](tmp)).cancelled).toBe(true);
+    expect(lastMetadata?.lastIndexedAt).toBe("successor checkpoint");
+    expect(savedStatuses).toEqual(["in-progress"]);
+    try {
+      expect(holdsProjectLock(tmp, "index")).toBe(true);
+    } finally {
+      await releaseProjectLock(tmp, "index");
+    }
+  });
+
   it("stops, and leaves the collection short of completed", async () => {
     const indexer = await import("../../src/services/indexer.js");
     const project = await fsp.mkdtemp(path.join(tmp, "project-"));
@@ -408,6 +439,31 @@ describe("indexProject when the lock is lost mid-run", () => {
 
     expect(result.cancelled).toBe(true);
     expect(savedStatuses.at(-1)).toBe("in-progress");
+  });
+
+  it.each(["graph decision", "symbol metadata"] as const)("starts no graph rebuild after losing ownership during the %s read", async phase => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { projectIdFromPath } = await import("../../src/config.js");
+    const { rebuildGraph, shouldRebuildGraph } = await import("../../src/services/code-graph.js");
+    const { loadSymbolGraphMeta } = await import("../../src/services/symbol-graph-store.js");
+    await fsp.writeFile(path.join(tmp, "a.ts"), "export const a = 1;");
+    await indexer.indexProject(tmp);
+    vi.mocked(rebuildGraph).mockClear();
+    const decision = { rebuild: phase === "graph decision", graphExists: true, reason: "graph input" };
+    vi.mocked(shouldRebuildGraph).mockImplementationOnce(async () => {
+      if (phase === "graph decision") compromise?.(new Error("lost ownership during graph decision"));
+      return decision;
+    });
+    if (phase === "symbol metadata") {
+      vi.mocked(loadSymbolGraphMeta).mockImplementationOnce(async () => {
+        compromise?.(new Error("lost ownership during symbol metadata read"));
+        return null;
+      });
+    }
+    const target = { projectId: projectIdFromPath(tmp), allowCreate: false, assertCurrent: async () => {} };
+    const result = await indexer.updateProjectIndex(tmp, undefined, undefined, target);
+    expect(result.cancelled).toBe(true);
+    expect(rebuildGraph).not.toHaveBeenCalled();
   });
 
   it("stops at the phase boundary when the lock is lost during the graph rebuild", async () => {

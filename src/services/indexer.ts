@@ -21,6 +21,7 @@ import {
   MAX_CHUNK_CHARS,
   PENDING_CHUNK_REPAIR,
   SPECIAL_FILES,
+  STORED_ONLY_CHUNK_REPAIR,
   SUPPORTED_EXTENSIONS
 } from "../constants.js";
 import type { FileChunk } from "../types.js";
@@ -46,7 +47,7 @@ import {
   resolveEffectiveIndexProfile,
   withEffectiveEmbedding,
 } from "./index-profile.js";
-import { acquireProjectLock, holdsProjectLock, releaseProjectLock } from "./lock.js";
+import { acquireProjectLock, releaseProjectLock } from "./lock.js";
 import { logger } from "./logger.js";
 import {
   type CollectionInfo,
@@ -104,6 +105,12 @@ const indexingInProgress = new Map<string, IndexingProgress>();
 /** Track the last completed indexing operation per project */
 const lastCompleted = new Map<string, IndexingCompleted>();
 
+function recordCompletion(projectPath: string, progress: IndexingProgress, result: IndexingCompleted): void {
+  // Only the registered run may publish its result. A completed successor
+  // removes its own entry, so a late predecessor still cannot overwrite it.
+  if (indexingInProgress.get(projectPath) === progress) lastCompleted.set(projectPath, result);
+}
+
 /** Cancellation requests — set to true to stop indexing at the next batch boundary */
 const cancellationRequested = new Map<string, boolean>();
 
@@ -158,30 +165,16 @@ export function requestCancellation(projectPath: string): boolean {
   return true;
 }
 
-/**
- * Stand down when the index lock is lost mid-run.
- *
- * The lock is keyed by project id and the collection is shared, so losing it
- * means another process may now be indexing what this run is still writing to.
- * Two writers is the state the reconciliation on resume exists to survive; not
- * racing in the first place is better.
- *
- * Cancellation is checked between batches and returns before the terminal
- * `completed` write, so the collection is left `in-progress` and the next run
- * reconciles it. That makes standing down safe even when the compromise was
- * spurious — the cost is one resumable run, against two processes writing to
- * one collection.
- *
- * `requestCancellation` no-ops if the run is not registered yet, which cannot
- * happen here: registration follows the lock acquisition with no `await`
- * between them, and this runs from proper-lockfile's timer, which cannot fire
- * during synchronous execution.
- */
-function cancelBecauseLockWasLost(projectPath: string): void {
-  logger.warn("Index lock lost while indexing — cancelling to avoid racing the new holder", {
-    projectPath,
-  });
-  requestCancellation(projectPath);
+/** Keep ownership scoped to this acquisition, even if another local run takes the same lock. */
+function indexLockOwnership(projectPath: string) {
+  let held = true;
+  return {
+    ownsLock: () => held,
+    onCompromised: () => {
+      held = false;
+      logger.warn("Index lock lost while indexing — cancelling to avoid racing the new holder", { projectPath });
+    },
+  };
 }
 
 /**
@@ -210,7 +203,7 @@ async function persistIndexResult(
   filesIndexed: number,
   hashes: Map<string, string>,
   effectiveProfile: EffectiveIndexProfile,
-  projectId: string,
+  ownsLock: () => boolean,
   pendingRepairs: boolean,
 ): Promise<boolean> {
   await saveProjectMetadata(
@@ -221,18 +214,19 @@ async function persistIndexResult(
     hashes,
     pendingRepairs ? "in-progress" : "completed",
     effectiveProfile,
+    ownsLock,
   );
 
-  if (!isCancellationRequested(resolvedPath)) return true;
-  if (pendingRepairs) return false;
-
-  if (!holdsProjectLock(resolvedPath, "index", projectId)) {
+  if (!ownsLock()) {
     logger.warn(
       "Cancelled while completing and the lock is no longer held — leaving metadata alone rather than overwriting the new holder",
       { projectPath: resolvedPath, collection },
     );
     return false;
   }
+
+  if (!isCancellationRequested(resolvedPath)) return true;
+  if (pendingRepairs) return false;
 
   logger.warn("Cancelled while the completed status was being written — reverting to in-progress", {
     projectPath: resolvedPath,
@@ -246,6 +240,7 @@ async function persistIndexResult(
     hashes,
     "in-progress",
     effectiveProfile,
+    ownsLock,
   );
   return false;
 }
@@ -302,16 +297,18 @@ async function reconcileHashesWithStoredPoints(
   } else {
     hashes.clear();
   }
-  for (const relativePath of pending) hashes.set(relativePath, PENDING_CHUNK_REPAIR);
+  for (const file of pending) {
+    hashes.set(file, hashes.has(file) ? PENDING_CHUNK_REPAIR : STORED_ONLY_CHUNK_REPAIR);
+  }
   return pending;
 }
 
-function cancelledBeforeIndexWrites(projectPath: string, progress: IndexingProgress, onProgress?: (message: string) => void): boolean {
-  if (!isCancellationRequested(projectPath)) return false;
+function cancelledBeforeIndexWrites(projectPath: string, progress: IndexingProgress, ownsLock: () => boolean, onProgress?: (message: string) => void): boolean {
+  if (ownsLock() && !isCancellationRequested(projectPath)) return false;
   const completedAt = Date.now();
   const message = "Indexing cancelled before writing any chunks or checkpoints.";
   onProgress?.(message);
-  lastCompleted.set(projectPath, {
+  recordCompletion(projectPath, progress, {
     type: progress.type, completedAt, durationMs: completedAt - progress.startedAt,
     filesProcessed: 0, chunksCreated: 0, error: message,
   });
@@ -968,6 +965,7 @@ async function discoverIndexableFiles(
   projectPath: string, extraExts: Set<string> | undefined, extensionLanguageMap: Map<string, string>,
   indexedPaths: Iterable<string>,
 ) {
+  const rootBefore = await fsp.stat(projectPath, { bigint: true });
   const ig = createIgnoreFilter(projectPath);
   const includeDot = (process.env.INCLUDE_DOT_FILES ?? "false").toLowerCase() === "true";
   // Glob treats an unreadable directory as empty. Remember actual read failures
@@ -1038,7 +1036,11 @@ async function discoverIndexableFiles(
   // Glob can return an empty or partial walk if the checkout disappears.
   // Verify the source after discovery, before its absence can authorize removals.
   await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
-  if (!(await fsp.stat(projectPath)).isDirectory()) throw new Error(`Cannot enumerate files: ${projectPath} is not a directory`);
+  const rootAfter = await fsp.stat(projectPath, { bigint: true });
+  if (!rootAfter.isDirectory()) throw new Error(`Cannot enumerate files: ${projectPath} is not a directory`);
+  if (rootBefore.dev !== rootAfter.dev || rootBefore.ino !== rootAfter.ino) {
+    throw new Error(`Cannot enumerate files: ${projectPath} changed during discovery`);
+  }
   const rootError = failures.get("");
   if (rootError) throw rootError;
   const unavailable = new Set<string>();
@@ -1099,10 +1101,11 @@ export async function indexProject(
 
   // Cross-process lock, taken non-reentrantly: a lock this process already
   // holds belongs to another run or to reclamation, never to this call.
+  const { ownsLock, onCompromised } = indexLockOwnership(resolvedPath);
   const lockAcquired = await acquireProjectLock(
     resolvedPath,
     "index",
-    () => cancelBecauseLockWasLost(resolvedPath),
+    onCompromised,
     { reentrant: false, projectId },
   );
   if (!lockAcquired) {
@@ -1114,9 +1117,9 @@ export async function indexProject(
   try {
     // Another process can checkpoint this project between lock acquisitions.
     invalidateProjectHashesForIdentity(projectId);
-    return await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
+    return await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
   } finally {
-    await releaseProjectLock(resolvedPath, "index", projectId);
+    if (ownsLock()) await releaseProjectLock(resolvedPath, "index", projectId);
   }
 }
 
@@ -1124,6 +1127,7 @@ export async function indexProject(
 async function indexProjectLocked(
   projectPath: string,
   projectId: string,
+  ownsLock: () => boolean,
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
@@ -1160,7 +1164,7 @@ async function indexProjectLocked(
   const hasExistingData = existingInfo !== null && existingInfo.pointsCount > 0;
 
   const pathsToRepair = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData);
-  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
 
@@ -1209,7 +1213,7 @@ async function indexProjectLocked(
   const { files, unavailable, errors: discoveryErrors } = await discoverIndexableFiles(
     resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(),
   );
-  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
 
@@ -1223,6 +1227,7 @@ async function indexProjectLocked(
     hashes,
     "in-progress",
     effectiveProfile,
+    ownsLock,
   );
   if (files.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1286,7 +1291,7 @@ async function indexProjectLocked(
   }
 
   await target?.assertCurrent();
-  const canDelete = () => !isCancellationRequested(resolvedPath);
+  const canDelete = () => ownsLock() && !isCancellationRequested(resolvedPath);
   if (hasExistingData || pathsToRepair.size > 0) {
     onProgress?.(`${chunkedFiles.length} files changed, ${skippedCount} unchanged/skipped`);
 
@@ -1330,11 +1335,11 @@ async function indexProjectLocked(
   for (let batchIdx = 0; batchIdx < chunkedFiles.length; batchIdx += INDEX_BATCH_SIZE) {
     await target?.assertCurrent();
     // ── Cancellation check: stop gracefully between batches ──
-    if (isCancellationRequested(resolvedPath)) {
+    if (!ownsLock() || isCancellationRequested(resolvedPath)) {
       const chunksIndexed = totalChunksCreated;
       onProgress?.(`Indexing cancelled after ${progress.batchesProcessed ?? 0}/${totalBatches} batches (${chunksIndexed} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
       logger.info("Indexing cancelled by user", { projectPath: resolvedPath, batchesCompleted: progress.batchesProcessed ?? 0, totalBatches, chunksIndexed });
-      lastCompleted.set(resolvedPath, {
+      recordCompletion(resolvedPath, progress, {
         type: "full-index",
         completedAt: Date.now(),
         durationMs: Date.now() - progress.startedAt,
@@ -1370,6 +1375,7 @@ async function indexProjectLocked(
         hashes,
         "in-progress",
         effectiveProfile,
+        ownsLock,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1411,7 +1417,7 @@ async function indexProjectLocked(
     // Throws if any point failed after the per-point fallback, so hashes below
     // are only advanced for a batch that landed in full.
     await target?.assertCurrent();
-    await upsertPreEmbeddedChunks(collection, batchPoints).catch((err) => {
+    await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock).catch((err) => {
       // Enrich the error with batch context for debugging
       const fileList = fileBatch.map((f) => f.relativePath).join(", ");
       const msg = err instanceof Error ? err.message : String(err);
@@ -1421,6 +1427,8 @@ async function indexProjectLocked(
         `Files in batch: ${fileList}`
       );
     });
+
+    if (!ownsLock()) break;
 
     // Update hashes for this batch's files
     for (const file of fileBatch) {
@@ -1439,6 +1447,7 @@ async function indexProjectLocked(
       hashes,
       "in-progress",
       effectiveProfile,
+      ownsLock,
     );
     progress.batchesProcessed = batchNum;
     onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1455,10 +1464,10 @@ async function indexProjectLocked(
   // the next run the collection is healthy — suppressing the reconciliation
   // that repairs it. The checkpoints above already persisted `in-progress`, so
   // returning here leaves the collection recoverable.
-  if (isCancellationRequested(resolvedPath)) {
+  if (!ownsLock() || isCancellationRequested(resolvedPath)) {
     onProgress?.(`Indexing cancelled before completion (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
     logger.info("Indexing cancelled before the completed transition", { projectPath: resolvedPath, chunksIndexed: chunksCreated });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1479,12 +1488,12 @@ async function indexProjectLocked(
     filesIndexed,
     hashes,
     effectiveProfile,
-    projectId,
+    ownsLock,
     pathsToRepair.size > 0 || unavailable.size > 0,
   );
   if (!canContinue) {
     onProgress?.(`Indexing cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1494,8 +1503,6 @@ async function indexProjectLocked(
     });
     return { filesIndexed: progress.filesProcessed, chunksCreated, cancelled: true };
   }
-
-  if (repairErrors.length > 0) throw new Error(`Unable to repair indexed chunks:\n${repairErrors.join("\n")}`);
 
   // Post-terminal phases are long, asynchronous, and write to collections the
   // reconciliation does not cover — the code graph, the symbol graph and the
@@ -1508,13 +1515,13 @@ async function indexProjectLocked(
     chunksCreated: number;
     cancelled: boolean;
   } | null => {
-    if (!isCancellationRequested(resolvedPath)) return null;
+    if (ownsLock() && !isCancellationRequested(resolvedPath)) return null;
     onProgress?.(`Indexing cancelled during ${progress.phase} (${chunksCreated} chunks saved). The index itself is written; re-run codebase_index to finish the remaining work.`);
     logger.info("Indexing cancelled during post-index work", {
       projectPath: resolvedPath,
       phase: progress.phase,
     });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1535,6 +1542,8 @@ async function indexProjectLocked(
     // The same extra extensions the index was built with: a graph built under
     // the defaults would drop every leaf node they admit, and the record would
     // then disagree with the next decision about which set was in force.
+    postIndexCancelled = stopIfCancelled();
+    if (postIndexCancelled) return postIndexCancelled;
     const graph = await rebuildGraph(resolvedPath, { extraExtensions, projectId, target });
     onProgress?.(`Code graph built: ${graph.nodes.length} files, ${graph.edges.length} edges`);
   } catch (graphErr) {
@@ -1561,6 +1570,8 @@ async function indexProjectLocked(
       progress.phase = "indexing context artifacts";
       onProgress?.(`Indexing ${artifactConfig.artifacts.length} context artifact${artifactConfig.artifacts.length === 1 ? "" : "s"}...`);
       await target?.assertCurrent();
+      postIndexCancelled = stopIfCancelled();
+      if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
@@ -1576,12 +1587,12 @@ async function indexProjectLocked(
     onProgress?.(`Context artifact indexing failed (non-fatal): ${artifactMsg}`);
   }
 
+  await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-
-  await target?.assertCurrent();
+  if (repairErrors.length > 0) throw new Error(`Unable to repair indexed chunks:\n${repairErrors.join("\n")}`);
   onProgress?.(`Indexing complete: ${filesIndexed} files, ${chunksCreated} chunks`);
-  lastCompleted.set(resolvedPath, {
+  recordCompletion(resolvedPath, progress, {
     type: "full-index",
     completedAt: Date.now(),
     durationMs: Date.now() - progress.startedAt,
@@ -1592,7 +1603,7 @@ async function indexProjectLocked(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     progress.error = message;
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1602,8 +1613,10 @@ async function indexProjectLocked(
     });
     throw err;
   } finally {
-    indexingInProgress.delete(resolvedPath);
-    cancellationRequested.delete(resolvedPath);
+    if (indexingInProgress.get(resolvedPath) === progress) {
+      indexingInProgress.delete(resolvedPath);
+      cancellationRequested.delete(resolvedPath);
+    }
   }
 }
 
@@ -1627,10 +1640,11 @@ export async function updateProjectIndex(
 
   // Cross-process lock, taken non-reentrantly; the full-index fallback below
   // runs under this same lock through the private locked path.
+  const { ownsLock, onCompromised } = indexLockOwnership(resolvedPath);
   const lockAcquired = await acquireProjectLock(
     resolvedPath,
     "index",
-    () => cancelBecauseLockWasLost(resolvedPath),
+    onCompromised,
     { reentrant: false, projectId },
   );
   if (!lockAcquired) {
@@ -1675,7 +1689,7 @@ export async function updateProjectIndex(
     }
     // Collection truly doesn't exist or is empty — safe to do a full index
     onProgress?.("No existing index found, performing full index...");
-    const result = await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
+    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
@@ -1688,12 +1702,12 @@ export async function updateProjectIndex(
       collection,
       pointsCount: info.pointsCount,
     });
-    const result = await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
+    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
   const pathsToRepair = await reconcileHashesWithStoredPoints(collection, hashes, true);
-  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
   }
   const storedProfile = await loadProjectEffectiveProfile(collection);
@@ -1716,7 +1730,7 @@ export async function updateProjectIndex(
   const { files: currentFiles, unavailable, errors: discoveryErrors } = await discoverIndexableFiles(
     resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(),
   );
-  if (cancelledBeforeIndexWrites(resolvedPath, progress, onProgress)) {
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
   }
 
@@ -1728,6 +1742,7 @@ export async function updateProjectIndex(
     hashes,
     "in-progress",
     effectiveProfile,
+    ownsLock,
   );
   if (currentFiles.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1750,7 +1765,7 @@ export async function updateProjectIndex(
   // it already held for them, so nothing downstream can tell they went unread —
   // except the code graph's rebuild gate, which would otherwise take that
   // stale hash as proof the file is unchanged while a rebuild would drop it.
-  const unreadableFiles = new Set<string>();
+  const unreadableFiles = new Set(unavailable);
 
   for (let i = 0; i < currentFiles.length; i += FILE_SCAN_BATCH) {
     const batch = currentFiles.slice(i, i + FILE_SCAN_BATCH);
@@ -1807,7 +1822,7 @@ export async function updateProjectIndex(
   let removed = 0;
   let chunksCreated = 0;
 
-  const canDelete = () => !isCancellationRequested(resolvedPath);
+  const canDelete = () => ownsLock() && !isCancellationRequested(resolvedPath);
   if (changedFiles.length > 0) {
     await target?.assertCurrent();
     // Delete old chunks for updated (not new) files
@@ -1835,10 +1850,10 @@ export async function updateProjectIndex(
     for (let batchIdx = 0; batchIdx < changedFiles.length; batchIdx += INDEX_BATCH_SIZE) {
       await target?.assertCurrent();
       // ── Cancellation check: stop gracefully between batches ──
-      if (isCancellationRequested(resolvedPath)) {
+      if (!ownsLock() || isCancellationRequested(resolvedPath)) {
         onProgress?.(`Update cancelled after ${progress.batchesProcessed ?? 0}/${totalBatches} batches (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
         logger.info("Incremental update cancelled by user", { projectPath: resolvedPath, batchesCompleted: progress.batchesProcessed ?? 0, totalBatches, chunksCreated });
-        lastCompleted.set(resolvedPath, {
+        recordCompletion(resolvedPath, progress, {
           type: "incremental-update",
           completedAt: Date.now(),
           durationMs: Date.now() - progress.startedAt,
@@ -1876,6 +1891,7 @@ export async function updateProjectIndex(
           hashes,
           "in-progress",
           effectiveProfile,
+          ownsLock,
         );
         progress.batchesProcessed = batchNum;
         onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -1917,7 +1933,9 @@ export async function updateProjectIndex(
       // Throws if any point failed after the per-point fallback, so hashes below
       // are only advanced for a batch that landed in full.
       await target?.assertCurrent();
-      await upsertPreEmbeddedChunks(collection, batchPoints);
+      await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock);
+
+      if (!ownsLock()) break;
 
       // Update hashes and counts for this batch's files
       for (const file of fileBatch) {
@@ -1938,6 +1956,7 @@ export async function updateProjectIndex(
         hashes,
         "in-progress",
         effectiveProfile,
+        ownsLock,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -1964,10 +1983,10 @@ export async function updateProjectIndex(
   // nothing changed, so a cancellation can arrive with no later check to read
   // it. Persisting `completed` over a half-removed collection is precisely the
   // state the reconciliation on resume exists to repair.
-  if (isCancellationRequested(resolvedPath)) {
+  if (!ownsLock() || isCancellationRequested(resolvedPath)) {
     onProgress?.(`Update cancelled before completion (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
     logger.info("Incremental update cancelled before the completed transition", { projectPath: resolvedPath, chunksCreated });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1987,12 +2006,12 @@ export async function updateProjectIndex(
     hashes.size - pathsToRepair.size,
     hashes,
     effectiveProfile,
-    projectId,
+    ownsLock,
     pathsToRepair.size > 0 || unavailable.size > 0,
   );
   if (!canContinue) {
     onProgress?.(`Update cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -2002,8 +2021,6 @@ export async function updateProjectIndex(
     });
     return { added, updated, removed, chunksCreated, cancelled: true };
   }
-
-  if (repairErrors.length > 0) throw new Error(`Unable to repair indexed chunks:\n${repairErrors.join("\n")}`);
 
   // Same post-terminal guard as the full index: the graph, symbol-graph and
   // context collections are written here, none of them covered by the
@@ -2016,13 +2033,13 @@ export async function updateProjectIndex(
     chunksCreated: number;
     cancelled: boolean;
   } | null => {
-    if (!isCancellationRequested(resolvedPath)) return null;
+    if (ownsLock() && !isCancellationRequested(resolvedPath)) return null;
     onProgress?.(`Update cancelled during ${progress.phase} (${chunksCreated} chunks saved). The index itself is written; re-run codebase_update to finish the remaining work.`);
     logger.info("Incremental update cancelled during post-index work", {
       projectPath: resolvedPath,
       phase: progress.phase,
     });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -2105,6 +2122,8 @@ export async function updateProjectIndex(
             ? `Building code dependency graph (${totalChanged} file(s) changed, full rebuild)...`
             : `Building code dependency graph (${decision.reason})...`,
         );
+        postIndexCancelled = stopIfCancelled();
+        if (postIndexCancelled) return postIndexCancelled;
         const graph = await rebuildGraph(resolvedPath, {
           skipSymbolGraph: false,
           extraExtensions,
@@ -2137,6 +2156,8 @@ export async function updateProjectIndex(
     if (artifactConfig?.artifacts?.length) {
       progress.phase = "indexing context artifacts";
       await target?.assertCurrent();
+      postIndexCancelled = stopIfCancelled();
+      if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
@@ -2149,13 +2170,13 @@ export async function updateProjectIndex(
     logger.warn("Context artifact indexing failed during incremental update (non-fatal)", { projectPath: resolvedPath, error: artifactMsg });
   }
 
+  await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-
-  await target?.assertCurrent();
+  if (repairErrors.length > 0) throw new Error(`Unable to repair indexed chunks:\n${repairErrors.join("\n")}`);
   onProgress?.(`Update complete: ${added} added, ${updated} updated, ${removed} removed`);
 
-  lastCompleted.set(resolvedPath, {
+  recordCompletion(resolvedPath, progress, {
     type: "incremental-update",
     completedAt: Date.now(),
     durationMs: Date.now() - progress.startedAt,
@@ -2166,7 +2187,7 @@ export async function updateProjectIndex(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     progress.error = message;
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -2176,9 +2197,11 @@ export async function updateProjectIndex(
     });
     throw err;
   } finally {
-    indexingInProgress.delete(resolvedPath);
-    cancellationRequested.delete(resolvedPath);
-    await releaseProjectLock(resolvedPath, "index", projectId);
+    if (indexingInProgress.get(resolvedPath) === progress) {
+      indexingInProgress.delete(resolvedPath);
+      cancellationRequested.delete(resolvedPath);
+    }
+    if (ownsLock()) await releaseProjectLock(resolvedPath, "index", projectId);
   }
 }
 

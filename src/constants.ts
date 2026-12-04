@@ -324,6 +324,8 @@ export function hashContent(content: string): string {
 
 /** A persisted file hash awaiting replacement. Real hashes are hexadecimal. */
 export const PENDING_CHUNK_REPAIR = "pending-chunk-repair";
+/** In-memory only. An unclaimed stored path enters the manifest after a successful repair. */
+export const STORED_ONLY_CHUNK_REPAIR = "stored-only-chunk-repair";
 
 // ── File type configuration ─────────────────────────────────────────────
 

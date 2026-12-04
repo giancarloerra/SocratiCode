@@ -48,9 +48,9 @@ vi.mock("../../src/services/embeddings.js", async (importOriginal) => {
   };
 });
 
-const { collectionName, projectIdFromPath } = await import("../../src/config.js");
+const { collectionName, contextCollectionName, graphCollectionName, projectIdFromPath } = await import("../../src/config.js");
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
-const { hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
+const { getLastCompleted, hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
 const {
   deleteFileChunks,
@@ -59,6 +59,8 @@ const {
   getCollectionInfo,
   getProjectMetadata,
   listIndexedFilePaths,
+  loadContextMetadata,
+  loadGraphData,
   loadIndexingStatus,
   loadProjectEffectiveProfile,
   loadProjectHashes,
@@ -380,6 +382,41 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each([indexProject, updateProjectIndex])("refuses removal from a checkout replaced during discovery through %p", async run => {
+    const project = path.join(root, "checkout");
+    const replacement = path.join(root, "replacement");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { "kept.txt": "source in the replacement" });
+      await indexProject(project);
+      await fsp.unlink(path.join(project, "kept.txt"));
+      await writeFiles(replacement, { "kept.txt": "source in the replacement" });
+      const read = fsp.readdir.bind(fsp);
+      let swapped = false;
+      const walk = vi.spyOn(fsp, "readdir").mockImplementation(async (dir, ...args) => {
+        const entries = await read(dir, ...args);
+        if (!swapped && String(dir) === project) {
+          swapped = true;
+          renameSync(project, path.join(root, "old-checkout"));
+          renameSync(replacement, project);
+        }
+        return entries;
+      });
+      try {
+        await expect(run(project)).rejects.toThrow(/changed during discovery/);
+        expect(swapped).toBe(true);
+      } finally {
+        walk.mockRestore();
+      }
+      expect(await listIndexedFilePaths(collection)).toContain("kept.txt");
+      expect((await loadProjectHashes(collection))?.get("kept.txt")).toBe(hashContent("source in the replacement"));
+      await run(project);
+      expect(await listIndexedFilePaths(collection)).toContain("kept.txt");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it.each([indexProject, updateProjectIndex])("cleans unrelated deletions when a repair file cannot be read through %p", async (run) => {
     const project = path.join(root, "unreadable");
     try {
@@ -405,6 +442,47 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(await updateProjectIndex(project)).toMatchObject({ updated: 1, chunksCreated: 1 });
       expect(await points("changed.txt")).toHaveLength(1);
       expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("maintains graphs and context while a separate chunk repair stays unreadable through %p", async (run) => {
+    const project = path.join(root, "independent-maintenance");
+    const projectId = projectIdFromPath(project);
+    const { loadFilePayload } = await import("../../src/services/symbol-graph-store.js");
+    const graphFiles = async () => (await loadGraphData(graphCollectionName(projectId)))?.nodes.map(node => node.relativePath);
+    const artifactHash = async () => (await loadContextMetadata(contextCollectionName(projectId)))?.find(item => item.name === "notes")?.contentHash;
+    try {
+      const config = { artifacts: [{ name: "notes", path: "./notes.md", description: "Project notes" }] };
+      await writeFiles(project, {
+        ".socraticodecontextartifacts.json": JSON.stringify(config), "notes.md": "First notes.",
+        "gone.ts": "export function obsoleteFeature() { return 1; }", "keep.ts": "export const keep = 1;",
+      });
+      await seedMixedFile(project, "current text");
+      expect(await graphFiles()).toContain("gone.ts");
+      expect(await loadFilePayload(projectId, "gone.ts")).not.toBeNull();
+      expect(await artifactHash()).toBe(hashContent("First notes."));
+      await fsp.unlink(path.join(project, "gone.ts"));
+      const read = fsp.readFile.bind(fsp);
+      const unavailable = vi.spyOn(fsp, "readFile").mockImplementation((file, ...args) => {
+        if (String(file) === path.join(project, "changed.txt")) return Promise.reject(new Error("repair read failed"));
+        return read(file, ...args);
+      });
+      try {
+        for (const text of ["Second notes.", "Third revision of the notes."]) {
+          await fsp.writeFile(path.join(project, "notes.md"), text);
+          await expect(run(project)).rejects.toThrow(/repair read failed/);
+          expect(await graphFiles()).not.toContain("gone.ts");
+          expect(await loadFilePayload(projectId, "gone.ts")).toBeNull();
+          expect(await artifactHash()).toBe(hashContent(text));
+          expect(await loadIndexingStatus(collectionName(projectId))).toBe("in-progress");
+        }
+      } finally {
+        unavailable.mockRestore();
+      }
+      await run(project);
+      expect(await loadIndexingStatus(collectionName(projectId))).toBe("completed");
     } finally {
       await cleanupTestCollections(project);
     }
@@ -449,13 +527,63 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         dirRead.mockRestore();
       }
       expect(await listIndexedFilePaths(collection)).toEqual(new Set([tracked, orphan, "runner"]));
-      expect((await loadProjectHashes(collection))?.get(tracked)).toBe(hashContent("tracked"));
+      const pendingHashes = await loadProjectHashes(collection);
+      expect(pendingHashes?.get(tracked)).toBe(hashContent("tracked"));
+      // A released writer treats an undiscoverable manifest key as deleted.
+      // These stored-only paths must remain outside its removal list.
+      expect(pendingHashes?.has(orphan)).toBe(false);
+      expect(pendingHashes?.has("runner")).toBe(false);
       expect(await loadIndexingStatus(collection)).toBe("in-progress");
       await run(project);
       expect(await loadProjectHashes(collection)).toEqual(new Map([
         [tracked, hashContent("tracked")], [orphan, hashContent("orphan")], ["runner", hashContent(script)],
       ]));
       expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("remembers a stored-only file across a failed repair followed by a discovery failure", async () => {
+    const project = path.join(root, "unclassified-after-retry");
+    const collection = collectionName(projectIdFromPath(project));
+    const runner = path.join(project, "runner");
+    const script = "#!/usr/bin/env bash\necho ready\n";
+    try {
+      await writeFiles(project, { runner: script, "keep.txt": "control" });
+      await indexProject(project);
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture metadata missing");
+      hashes.delete("runner");
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+
+      const read = fsp.readFile.bind(fsp);
+      const failedRepair = vi.spyOn(fsp, "readFile").mockImplementation((file, ...args) => {
+        if (String(file) === runner) return Promise.reject(new Error("repair read failed"));
+        return read(file, ...args);
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/repair read failed/);
+      } finally {
+        failedRepair.mockRestore();
+      }
+      expect((await loadProjectHashes(collection))?.has("runner")).toBe(false);
+
+      const open = fsp.open.bind(fsp);
+      const failedDiscovery = vi.spyOn(fsp, "open").mockImplementation((file, ...args) => {
+        if (String(file) === runner) return Promise.reject(Object.assign(new Error("head read failed"), { code: "EACCES" }));
+        return open(file, ...args);
+      });
+      try {
+        await expect(indexProject(project)).rejects.toThrow(/head read failed/);
+      } finally {
+        failedDiscovery.mockRestore();
+      }
+      expect((await loadProjectHashes(collection))?.has("runner")).toBe(false);
+      expect(await listIndexedFilePaths(collection)).toContain("runner");
+      await updateProjectIndex(project);
+      expect((await loadProjectHashes(collection))?.get("runner")).toBe(hashContent(script));
     } finally {
       await cleanupTestCollections(project);
     }
@@ -492,6 +620,55 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(await listIndexedFilePaths(collection)).toEqual(new Set([file]));
       expect(await loadIndexingStatus(collection)).toBe("in-progress");
       await updateProjectIndex(project);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("keeps a successor's real Qdrant checkpoint after ownership changes during %p", async run => {
+    const project = path.join(root, "successor");
+    const projectId = projectIdFromPath(project);
+    const collection = collectionName(projectId);
+    const lock = await import("../../src/services/lock.js");
+    try {
+      await writeFiles(project, { "tracked.ts": "export const first = 1;" });
+      await indexProject(project);
+      await writeFiles(project, { "tracked.ts": "export const first = 2;" });
+
+      const acquire = lock.acquireProjectLock;
+      let notifyLoss: ((error: Error) => void | Promise<void>) | undefined;
+      const acquisition = vi.spyOn(lock, "acquireProjectLock").mockImplementation((p, operation, callback, options) => {
+        if (operation === "index") notifyLoss = callback;
+        return acquire(p, operation, callback, options);
+      });
+      const client = getClient();
+      const apply = client.upsert.bind(client);
+      let handoff = true;
+      const write = vi.spyOn(client, "upsert").mockImplementation(async (name, request) => {
+        const result = await apply(name, request);
+        if (name === collection && handoff) {
+          handoff = false;
+          if (!notifyLoss) throw new Error("Index writer did not register its lock callback");
+          // Deliver the notification after the submitted write has landed.
+          // The successor acquires the actual lock and checkpoints to Qdrant.
+          await lock.releaseProjectLock(project, "index", projectId);
+          await notifyLoss(new Error("index ownership changed"));
+          await writeFiles(project, { "successor.ts": "export const next = 3;" });
+          expect((await updateProjectIndex(project)).cancelled).toBe(false);
+        }
+        return result;
+      });
+      try {
+        expect((await run(project)).cancelled).toBe(true);
+        expect(handoff).toBe(false);
+      } finally {
+        write.mockRestore();
+        acquisition.mockRestore();
+      }
+      expect(getLastCompleted(project)).toMatchObject({ type: "incremental-update" });
+      expect(getLastCompleted(project)?.error).toBeUndefined();
+      expect((await loadProjectHashes(collection))?.get("successor.ts")).toBe(hashContent("export const next = 3;"));
       expect(await loadIndexingStatus(collection)).toBe("completed");
     } finally {
       await cleanupTestCollections(project);
