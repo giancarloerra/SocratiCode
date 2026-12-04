@@ -335,6 +335,16 @@ describe("indexProject when the lock is lost mid-run", () => {
     }
   });
 
+  it("honours a user stop requested while the full-index tool was preparing infrastructure", async () => {
+    const indexer = await import("../../src/services/indexer.js");
+    indexer.setIndexingProgress(tmp, { type: "full-index", phase: "preparing infrastructure", startedAt: Date.now(), filesTotal: 0, filesProcessed: 0 });
+    expect(indexer.requestCancellation(tmp)).toBe(true);
+    indexer.setIndexingProgress(tmp, null);
+    expect((await indexer.indexProject(tmp)).cancelled).toBe(true);
+    expect(savedStatuses).toEqual([]);
+    expect((await indexer.indexProject(tmp)).cancelled).toBe(false);
+  });
+
   it("stops, and leaves the collection short of completed", async () => {
     const indexer = await import("../../src/services/indexer.js");
     const project = await fsp.mkdtemp(path.join(tmp, "project-"));

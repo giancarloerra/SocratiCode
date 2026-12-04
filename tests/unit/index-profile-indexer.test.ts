@@ -228,8 +228,8 @@ describe("code-index effective profile compatibility", () => {
 
     await indexer[method](project, undefined, undefined, gitTarget ? target : undefined);
 
-    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "notes.txt", gitTarget, expect.any(Function));
-    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget, expect.any(Function));
+    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "notes.txt", gitTarget, expect.any(Function), expect.any(Function));
+    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget, expect.any(Function), expect.any(Function));
   });
 
   it.each(["updateProjectIndex", "indexProject"] as const)("%s reloads another writer's file hashes after acquiring the lock", async (entry) => {

@@ -417,6 +417,33 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each([indexProject, updateProjectIndex])("rechecks the checkout before removing files absent from the earlier census through %p", async run => {
+    const project = path.join(root, "checkout");
+    const replacement = path.join(root, "replacement");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { "kept.txt": "preserve this point" });
+      await indexProject(project);
+      await fsp.unlink(path.join(project, "kept.txt"));
+      await writeFiles(replacement, { "kept.txt": "preserve this point" });
+      let swapped = false;
+      await expect(run(project, message => {
+        if (!swapped && /^Found \d+ indexable files/.test(message)) {
+          swapped = true;
+          renameSync(project, path.join(root, "old-checkout"));
+          renameSync(replacement, project);
+        }
+      })).rejects.toThrow(/changed/);
+      expect(swapped).toBe(true);
+      expect(await listIndexedFilePaths(collection)).toContain("kept.txt");
+      expect((await loadProjectHashes(collection))?.has("kept.txt")).toBe(true);
+      await run(project);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it.each([indexProject, updateProjectIndex])("cleans unrelated deletions when a repair file cannot be read through %p", async (run) => {
     const project = path.join(root, "unreadable");
     try {
@@ -652,6 +679,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
           if (!notifyLoss) throw new Error("Index writer did not register its lock callback");
           // Deliver the notification after the submitted write has landed.
           // The successor acquires the actual lock and checkpoints to Qdrant.
+          expect(requestCancellation(project)).toBe(true);
           await lock.releaseProjectLock(project, "index", projectId);
           await notifyLoss(new Error("index ownership changed"));
           await writeFiles(project, { "successor.ts": "export const next = 3;" });
@@ -710,6 +738,35 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await run(project);
       expect(await listIndexedFilePaths(collection)).toEqual(new Set(["kept.txt"]));
       expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("repairs a previously verified file when neither the point count nor the completed manifest changes", async () => {
+    const project = path.join(root, "same-count");
+    const collection = collectionName(projectIdFromPath(project));
+    const file = "tracked.txt";
+    const text = (word: string) => Array.from({ length: 250 }, (_, i) => `${word} content for source line ${i}.`).join("\n");
+    const points = async () => (await getClient().scroll(collection, { limit: 100, with_payload: true, with_vector: true })).points;
+    try {
+      await writeFiles(project, { [file]: text("older") });
+      await indexProject(project);
+      const older = await points();
+      await writeFiles(project, { [file]: text("newer") });
+      await updateProjectIndex(project);
+      await updateProjectIndex(project);
+      const current = await points();
+      const old = older.find(point => current.some(p => p.id === point.id));
+      if (!old?.vector || current.length < 2) throw new Error("Expected multiple chunks with an overlapping point ID");
+      const before = await getProjectMetadata(collection);
+      const hashes = await loadProjectHashes(collection);
+      await getClient().upsert(collection, { wait: true, points: [{ id: old.id, vector: old.vector, payload: old.payload }] });
+      expect((await points()).length).toBe(current.length);
+      expect(await getProjectMetadata(collection)).toEqual(before);
+      expect(await loadProjectHashes(collection)).toEqual(hashes);
+      expect(await updateProjectIndex(project)).toMatchObject({ added: 0, updated: 1 });
+      expect(await points()).toEqual(current);
     } finally {
       await cleanupTestCollections(project);
     }

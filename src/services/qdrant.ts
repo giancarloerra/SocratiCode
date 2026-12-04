@@ -30,9 +30,11 @@ async function withRetry<T>(
   operation: () => Promise<T>,
   label: string,
   maxRetries = MAX_RETRIES,
+  beforeAttempt?: () => Promise<void>,
 ): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    if (beforeAttempt) await beforeAttempt();
     try {
       return await operation();
     } catch (err) {
@@ -911,12 +913,17 @@ export async function upsertPreEmbeddedChunks(
 /** Delete a file's chunks, optionally waiting for application before reporting freshness.
  * A guarded call returns false if ownership is withdrawn before a request or retry. */
 export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion?: boolean): Promise<undefined>;
-export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion: boolean, canDelete: () => boolean): Promise<boolean>;
+export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion: boolean, canDelete: () => boolean, verifySource?: () => Promise<void>): Promise<boolean>;
 export async function deleteFileChunks(
-  collectionName: string, relativePath: string, waitForCompletion = false, canDelete?: () => boolean,
+  collectionName: string, relativePath: string, waitForCompletion = false, canDelete?: () => boolean, verifySource?: () => Promise<void>,
 ): Promise<boolean | undefined> {
   const qdrant = getClient();
   logger.info("Deleting file chunks", { collection: collectionName, relativePath });
+  // A changed checkout invalidates the census. Keep that failure outside
+  // the transport retry loop and recheck before retiring the manifest entry.
+  const verify = verifySource && (async () => {
+    if (!canDelete || canDelete()) await verifySource();
+  });
   const deleted = await withRetry(async () => {
     if (canDelete && !canDelete()) return false;
     await qdrant.delete(collectionName, {
@@ -924,7 +931,8 @@ export async function deleteFileChunks(
       filter: { must: [{ key: "relativePath", match: { value: relativePath } }] },
     });
     return true;
-  }, "Qdrant delete chunks");
+  }, "Qdrant delete chunks", MAX_RETRIES, verify);
+  if (deleted && verify) await verify();
   return canDelete ? deleted : undefined;
 }
 

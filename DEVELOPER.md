@@ -475,7 +475,7 @@ When `codebase_update` is called:
 4. Return delta: { added, updated, removed, chunksCreated, cancelled }
 ```
 
-Each writer reloads file hashes after it acquires the project’s index lock. For an existing nonempty index, both indexing entry points read the stored paths and file hashes in pages of up to 1,000 points. Healthy files keep their embeddings.
+Each writer reloads file hashes after it acquires the project’s index lock. For an existing nonempty index, both indexing entry points read the stored paths and file hashes in pages of up to 1,000 points. Replacing a point under its existing ID can leave both the manifest and the total point count unchanged. The scan requests only the relative path and file hash. Healthy files keep their embeddings.
 
 An in-progress checkpoint records `pending-chunk-repair` for each previously tracked file whose stored chunks need replacement. Once the replacement finishes, the checkpoint records the verified file hash. Older writers also recognize the pending entry as changed and can remove its points if the file has disappeared. If a repair file cannot be read or chunked, the updater processes other files and deletions, leaves the repair pending, and reports the error. The next update retries that file. If directory enumeration or extensionless file detection fails, both indexing paths preserve the affected indexed files and report the read error after processing unrelated changes. Confirmed removals and exclusions still take effect. A path found only in stored chunks enters the legacy file list after a successful replacement. Until then, the next scan finds it through its stored points. Independent graph and context updates continue while a file repair is pending.
 

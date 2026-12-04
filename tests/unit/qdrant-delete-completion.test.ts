@@ -43,6 +43,14 @@ describe("file deletion completion", () => {
     expect(deletePoints).toHaveBeenCalledTimes(1);
   });
 
+  it("verifies the checkout again before a network retry and propagates a changed root immediately", async () => {
+    const verifyRoot = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("checkout changed"));
+    deletePoints.mockRejectedValueOnce(new Error("connection closed"));
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts", true, () => true, verifyRoot)).rejects.toThrow("checkout changed");
+    expect(verifyRoot).toHaveBeenCalledTimes(2);
+    expect(deletePoints).toHaveBeenCalledTimes(1);
+  });
+
   it("propagates a failed completion request instead of reporting deletion success", async () => {
     deletePoints.mockRejectedValue(new Error("Qdrant deletion could not complete"));
     await expect(deleteFileChunks("codebase_fixture", "removed.ts", true)).rejects.toThrow("Qdrant deletion could not complete");
