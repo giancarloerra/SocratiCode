@@ -21,7 +21,7 @@ import { getLockHolderPid, releaseAllLocks } from "./lock.js";
 import { logger } from "./logger.js";
 import { getProjectMetadata, listCodebaseCollections } from "./qdrant.js";
 import { cleanStaleGenerations, coordinateProject, loadSymbolGraphMeta } from "./symbol-graph-store.js";
-import { isWatching, startWatchingAutomatically, stopAllWatchers } from "./watcher.js";
+import { isWatching, startWatchingAutomatically, stopAllWatchers, withRepairWatcher } from "./watcher.js";
 
 /**
  * Auto-resume indexed projects on server startup.
@@ -263,7 +263,7 @@ async function resumeProject(
     logger.info("Auto-resume: detected incomplete index, resuming indexing", { projectPath: resolvedPath });
     const resumeOnProgress = (msg: string) => logger.info(msg, { tool: "auto-resume", projectPath: resolvedPath });
     try {
-      const result = await indexProject(resolvedPath, resumeOnProgress);
+      const result = await withRepairWatcher(resolvedPath, indexProject(resolvedPath, resumeOnProgress));
       logger.info("Auto-resume: incomplete index recovery completed", {
         projectPath: resolvedPath,
         filesIndexed: result.filesIndexed,

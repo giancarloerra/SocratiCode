@@ -95,6 +95,7 @@ const mockStartWatching = vi.fn(async () => true);
 const mockStartWatchingAutomatically = vi.fn(async () => true);
 
 vi.mock("../../src/services/watcher.js", () => ({
+  withRepairWatcher: <T>(_path: string, indexing: Promise<T>) => indexing,
   isWatching: (...args: unknown[]) => mockIsWatching(...(args as [string])),
   stopWatching: (...args: unknown[]) => mockStopWatching(...(args as [string])),
   startWatching: (...args: unknown[]) => mockStartWatching(...args),

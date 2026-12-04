@@ -56,6 +56,7 @@ vi.mock("../../src/services/lock.js", () => ({
 }));
 
 vi.mock("../../src/services/watcher.js", () => ({
+  withRepairWatcher: <T>(_path: string, indexing: Promise<T>) => indexing,
   isWatching: vi.fn().mockReturnValue(false),
   startWatchingAutomatically: vi.fn().mockResolvedValue(true),
   stopAllWatchers: vi.fn().mockResolvedValue(undefined),

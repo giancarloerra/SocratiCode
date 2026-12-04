@@ -26,7 +26,7 @@ import {
   profileExtensionLanguageMap,
   resolveEffectiveIndexProfile,
 } from "./index-profile.js";
-import { FILE_SCAN_BATCH, isIndexingInProgress, updateProjectIndex } from "./indexer.js";
+import { FILE_SCAN_BATCH, isIndexingInProgress, PendingIndexRepairsError, updateProjectIndex } from "./indexer.js";
 import { acquireProjectLock, isProjectLocked, releaseProjectLock } from "./lock.js";
 import { logger } from "./logger.js";
 import {
@@ -522,6 +522,23 @@ export async function startWatchingAutomatically(
 ): Promise<boolean> {
   if (getWatcherMode() !== "auto") return false;
   return startWatching(projectPath, onProgress);
+}
+
+/** Keep automatic refresh available when only individual file repairs are pending. */
+export async function withRepairWatcher<T>(projectPath: string, indexing: Promise<T>): Promise<T> {
+  try {
+    return await indexing;
+  } catch (error) {
+    if (error instanceof PendingIndexRepairsError) {
+      try {
+        await startWatchingAutomatically(projectPath);
+      } catch (watchError) {
+        const detail = watchError instanceof Error ? watchError.message : String(watchError);
+        throw new AggregateError([error, watchError], `${error.message}\nCould not start the file watcher: ${detail}`);
+      }
+    }
+    throw error;
+  }
 }
 
 /** Stop watching a project directory */

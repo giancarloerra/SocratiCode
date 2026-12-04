@@ -52,6 +52,10 @@ const { collectionName, contextCollectionName, graphCollectionName, projectIdFro
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
 const { getLastCompleted, hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
+const { isWatching, stopWatching, withRepairWatcher } = await import("../../src/services/watcher.js");
+const { handleIndexTool } = await import("../../src/tools/index-tools.js");
+const { gitRefreshTarget, readGitState } = await import("../../src/services/git-state.js");
+const { git } = await import("../helpers/git.js");
 const {
   deleteFileChunks,
   deleteProjectMetadata,
@@ -968,7 +972,10 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
           payload: { ...correct.payload, startLine: 99, content: "superseded excerpt" },
         }] });
         expect((await points()).length).toBe(original.length);
+        vi.mocked(generateEmbeddings).mockClear();
         await run(project);
+        const inputs = vi.mocked(generateEmbeddings).mock.calls.flatMap(([texts]) => texts);
+        expect(inputs).toEqual([expect.stringContaining("current source")]);
         expect(await points()).toEqual(original);
         const proofs = new Map<string, string>();
         await loadIndexingStatus(collection, proofs);
@@ -977,6 +984,115 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         await run(project);
         expect(generateEmbeddings).not.toHaveBeenCalled();
       }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("keeps an unreadable legacy manifest entry with missing points pending through %p", async run => {
+    const project = path.join(root, "missing-points");
+    const lost = "lost.txt";
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      for (const withControl of [true, false]) {
+        await writeFiles(project, { [lost]: "recover this source", "kept.txt": "keep this source" });
+        await indexProject(project);
+        if (!withControl) {
+          await fsp.unlink(path.join(project, "kept.txt"));
+          await updateProjectIndex(project);
+        }
+        await simulateInterruptedRemoval(collection, project, lost);
+        const read = fsp.readFile.bind(fsp);
+        const blocked = vi.spyOn(fsp, "readFile").mockImplementation((file, ...args) => {
+          if (String(file) === path.join(project, lost)) return Promise.reject(new Error("tracked source remains unreadable"));
+          return read(file, ...args);
+        });
+        try {
+          await expect(run(project)).rejects.toThrow(/tracked source remains unreadable/);
+          expect((await loadProjectHashes(collection))?.get(lost)).toBe("pending-chunk-repair");
+          expect(await loadIndexingStatus(collection)).toBe("in-progress");
+        } finally {
+          blocked.mockRestore();
+        }
+        await run(project);
+        expect(await listIndexedFilePaths(collection)).toContain(lost);
+        expect(await loadIndexingStatus(collection)).toBe("completed");
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("keeps automatic file watching after an isolated repair failure and respects the other watcher modes", async () => {
+    const project = path.join(await fsp.realpath(root), "watch-repair");
+    try {
+      const { collection } = await seedMixedFile(project, "recover this source");
+      const originalError = new Error("indexing stopped before the scan");
+      process.env.SOCRATICODE_WATCHER = "auto";
+      await expect(withRepairWatcher(project, Promise.reject(originalError))).rejects.toBe(originalError);
+      expect(isWatching(project)).toBe(false);
+
+      const read = fsp.readFile.bind(fsp);
+      const blocked = vi.spyOn(fsp, "readFile").mockImplementation((file, ...args) => {
+        if (String(file) === path.join(project, "changed.txt")) return Promise.reject(new Error("repair source unreadable"));
+        return read(file, ...args);
+      });
+      try {
+        for (const mode of ["manual", "off", "git", "auto"]) {
+          process.env.SOCRATICODE_WATCHER = mode;
+          const update = mode === "auto"
+            ? handleIndexTool("codebase_update", { projectPath: project })
+            : withRepairWatcher(project, updateProjectIndex(project));
+          await expect(update).rejects.toThrow(/repair source unreadable/);
+          expect(isWatching(project)).toBe(mode === "auto");
+          expect(await loadIndexingStatus(collection)).toBe("in-progress");
+        }
+      } finally {
+        blocked.mockRestore();
+      }
+      await fsp.writeFile(path.join(project, "changed.txt"), "restored file change");
+      await vi.waitFor(async () => {
+        expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent("restored file change"));
+        expect(await loadIndexingStatus(collection)).toBe("completed");
+      }, { interval: 250, timeout: 30_000 });
+    } finally {
+      await stopWatching(project);
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("stops repair pruning if Git switches branches during the replacement upsert through %p", async run => {
+    const project = path.join(root, "switch-before-prune");
+    await fsp.mkdir(project);
+    git(project, "init", "-b", "main");
+    git(project, "commit", "--allow-empty", "-m", "Fixture");
+    try {
+      const { collection, points, current } = await seedMixedFile(project, "current source");
+      const before = await points("changed.txt");
+      const target = gitRefreshTarget(project, await readGitState(project), false);
+      const client = getClient();
+      const apply = client.upsert.bind(client);
+      let switched = false;
+      const write = vi.spyOn(client, "upsert").mockImplementation(async (name, request) => {
+        const result = await apply(name, request);
+        if (name === collection && !switched) {
+          git(project, "checkout", "-b", "other");
+          switched = true;
+        }
+        return result;
+      });
+      try {
+        await expect(run(project, undefined, undefined, target)).rejects.toThrow(/Git checkout changed/);
+        expect(switched).toBe(true);
+        expect(await points("changed.txt")).toEqual(before);
+        expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      } finally {
+        write.mockRestore();
+      }
+      git(project, "checkout", "main");
+      await run(project, undefined, undefined, target);
+      expect(await points("changed.txt")).toEqual(current);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
     } finally {
       await cleanupTestCollections(project);
     }

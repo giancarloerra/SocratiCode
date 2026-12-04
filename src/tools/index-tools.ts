@@ -21,7 +21,7 @@ import {
 import { acquireReclamationBarrier, WRITER_OPERATIONS } from "../services/reclamation-barrier.js";
 import { dropSymbolGraphCache } from "../services/symbol-graph-cache.js";
 import { resetSymbolGraphCollectionCache } from "../services/symbol-graph-store.js";
-import { getWatchedProjects, isWatching, startWatching, startWatchingAutomatically, stopWatching } from "../services/watcher.js";
+import { getWatchedProjects, isWatching, startWatching, startWatchingAutomatically, stopWatching, withRepairWatcher } from "../services/watcher.js";
 
 const DOCKER_NOT_AVAILABLE_MESSAGE = [
   "❌ Docker is not available.",
@@ -301,7 +301,9 @@ export async function handleIndexTool(
       setIndexingProgress(resolved, null);
 
       // Start indexing — do NOT await. Runs in the background on the event loop.
-      indexProject(resolved, bgOnProgress, extraExts.size > 0 ? extraExts : undefined, gitOperation?.target)
+      withRepairWatcher(resolved, indexProject(
+        resolved, bgOnProgress, extraExts.size > 0 ? extraExts : undefined, gitOperation?.target,
+      ))
         .then(async (result) => {
           await finishGitIndex(resolved, gitOperation, result);
           logger.info("Background indexing completed", {
@@ -355,7 +357,9 @@ export async function handleIndexTool(
       const gitOperation = await prepareGitIndex(resolved, updateExtraExts.size > 0 ? updateExtraExts : undefined);
       let result: Awaited<ReturnType<typeof updateProjectIndex>>;
       try {
-        result = await updateProjectIndex(projectPath, onProgress, updateExtraExts.size > 0 ? updateExtraExts : undefined, gitOperation?.target);
+        result = await withRepairWatcher(resolved, updateProjectIndex(
+          projectPath, onProgress, updateExtraExts.size > 0 ? updateExtraExts : undefined, gitOperation?.target,
+        ));
         await finishGitIndex(resolved, gitOperation, result);
       } catch (err) {
         await finishGitIndex(resolved, gitOperation, { cancelled: false, skipped: err instanceof Error ? err.message : String(err) });

@@ -305,12 +305,13 @@ async function reconcileHashesWithStoredPoints(
   for (const [file, hash] of hashes) {
     if (hash === PENDING_CHUNK_REPAIR || hash === STORED_ONLY_CHUNK_REPAIR) pending.add(file);
   }
-  // A pending journal entry can outlive the last point. Verify the actual
-  // collection before exposing that path to older writers for recovery.
-  if (hasExistingData || (collectionExists && pending.size > 0)) {
-    const interrupted = await loadIndexingStatus(collection, layouts) === "in-progress";
+  // Only an expected empty layout proves that a tracked file needs no points.
+  // Older in-progress manifests can retain an ordinary hash after a deletion.
+  const hasManifestOrPoints = hashes.size > 0 || hasExistingData;
+  const interrupted = hasManifestOrPoints && await loadIndexingStatus(collection, layouts) === "in-progress";
+  if (collectionExists && hasManifestOrPoints) {
     const streams = new Map<string, Hash>();
-    const stored = await listIndexedFilePaths(collection, undefined, (file, storedHash, id) => {
+    await listIndexedFilePaths(collection, undefined, (file, storedHash, id) => {
       if (!hashes.has(file) || storedHash !== hashes.get(file)) pending.add(file);
       let stream = streams.get(file);
       if (!stream) {
@@ -320,18 +321,14 @@ async function reconcileHashesWithStoredPoints(
       stream.update(String(id)).update("\n");
     });
     for (const [file, stream] of streams) observed.set(file, stream.digest("hex"));
-    for (const [file, hash] of hashes) {
-      const proof = layouts.get(file);
-      const actual = observed.get(file) ?? EMPTY_CHUNK_LAYOUT;
-      if (proof?.startsWith(`${hash}:`) && proof !== `${hash}:${actual}`) pending.add(file);
-      if (interrupted && stored.size > 0 && !stored.has(file) && !pending.has(file) && proof !== `${hash}:${EMPTY_CHUNK_LAYOUT}`) {
-        hashes.delete(file);
-      }
+  }
+  for (const [file, hash] of hashes) {
+    const proof = layouts.get(file);
+    const actual = observed.get(file) ?? EMPTY_CHUNK_LAYOUT;
+    if (proof?.startsWith(`${hash}:`) && proof !== `${hash}:${actual}`) pending.add(file);
+    if (!observed.has(file) && (interrupted || !hasExistingData) && proof !== `${hash}:${EMPTY_CHUNK_LAYOUT}`) {
+      pending.add(file);
     }
-  } else {
-    // Drop ordinary hashes for an empty collection, but retain each pending
-    // path's original ownership across repeated failed reads.
-    for (const file of hashes.keys()) if (!pending.has(file)) hashes.delete(file);
   }
   for (const file of pending) {
     const previous = hashes.get(file);
@@ -1020,6 +1017,14 @@ function chunkByLines(
   return chunks;
 }
 
+/** All other index work finished; a later file change can retry these paths. */
+export class PendingIndexRepairsError extends Error {
+  constructor(errors: readonly string[]) {
+    super(`Unable to repair indexed chunks:\n${errors.join("\n")}`);
+    this.name = "PendingIndexRepairsError";
+  }
+}
+
 class DeferredFileRemoval extends Error {}
 
 async function removeAbsentFiles(
@@ -1078,7 +1083,7 @@ export async function getIndexableFiles(
 
 async function discoverIndexableFiles(
   projectPath: string, extraExts: Set<string> | undefined, extensionLanguageMap: Map<string, string>,
-  indexedPaths: Iterable<string>,
+  indexedPaths: Iterable<string>, target?: GitRefreshTarget,
 ) {
   const rootBefore = await fsp.stat(projectPath, { bigint: true });
   async function verifyRoot() {
@@ -1088,6 +1093,7 @@ async function discoverIndexableFiles(
     if (rootBefore.dev !== current.dev || rootBefore.ino !== current.ino) {
       throw new Error(`Cannot reconcile files: ${projectPath} changed during discovery or indexing`);
     }
+    await target?.assertCurrent();
   }
   const ig = createIgnoreFilter(projectPath);
   const includeDot = (process.env.INCLUDE_DOT_FILES ?? "false").toLowerCase() === "true";
@@ -1370,7 +1376,7 @@ async function indexProjectLocked(
   // ── Phase 1: Scan and chunk files ──
   progress.phase = "scanning files";
   const { files, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
-    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(),
+    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
@@ -1633,7 +1639,6 @@ async function indexProjectLocked(
 
   // Final metadata save
   progress.phase = "saving metadata";
-  await target?.assertCurrent();
   await verifyRoot();
   const canContinue = await persistIndexResult(
     collection,
@@ -1745,7 +1750,7 @@ async function indexProjectLocked(
   await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-  if (repairErrors.length > 0) throw new Error(`Unable to repair indexed chunks:\n${repairErrors.join("\n")}`);
+  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors);
   onProgress?.(`Indexing complete: ${filesIndexed} files, ${chunksCreated} chunks`);
   recordCompletion(resolvedPath, progress, {
     type: "full-index",
@@ -1885,7 +1890,7 @@ export async function updateProjectIndex(
   // ── Phase 1: Scan files and identify changes ──
   progress.phase = "scanning for changes";
   const { files: currentFiles, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
-    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(),
+    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
@@ -2150,7 +2155,6 @@ export async function updateProjectIndex(
   }
 
   // Persist updated hashes
-  await target?.assertCurrent();
   await verifyRoot();
   const canContinue = await persistIndexResult(
     collection,
@@ -2327,7 +2331,7 @@ export async function updateProjectIndex(
   await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-  if (repairErrors.length > 0) throw new Error(`Unable to repair indexed chunks:\n${repairErrors.join("\n")}`);
+  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors);
   onProgress?.(`Update complete: ${added} added, ${updated} updated, ${removed} removed`);
 
   recordCompletion(resolvedPath, progress, {
