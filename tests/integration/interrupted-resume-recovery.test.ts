@@ -1230,9 +1230,15 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
   it.each(["native event", "other writer"] as const)("retains a pending handoff edit during %s", async contention => {
     const project = path.join(await fsp.realpath(root), "handoff-edit");
     await writeFiles(project, { "first.txt": "initial" });
-    const first = projectIdFromPath(project);
-    const second = `${first}-other`;
     const previousId = process.env.SOCRATICODE_PROJECT_ID;
+    delete process.env.SOCRATICODE_PROJECT_ID;
+    process.env.SOCRATICODE_BRANCH_AWARE = "true";
+    git(project, "init", "-b", "original");
+    git(project, "add", "first.txt");
+    git(project, "commit", "-m", "Initial fixture");
+    git(project, "branch", "replacement");
+    const first = projectIdFromPath(project, "original");
+    const second = projectIdFromPath(project, "replacement");
     const { PendingIndexRepairsError } = await import("../../src/services/indexer.js");
     const qdrant = await import("../../src/services/qdrant.js");
     const write = qdrant.upsertPreEmbeddedChunks;
@@ -1250,13 +1256,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     });
     try {
       process.env.SOCRATICODE_WATCHER = "auto";
-      process.env.SOCRATICODE_PROJECT_ID = second;
+      git(project, "switch", "replacement");
       await indexProject(project);
-      process.env.SOCRATICODE_PROJECT_ID = first;
+      git(project, "switch", "original");
       await indexProject(project);
       const pending = new PendingIndexRepairsError(["first.txt pending"], first);
       await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
-      process.env.SOCRATICODE_PROJECT_ID = second;
+      git(project, "switch", "replacement");
       if (contention === "other writer") {
         externalLock = await lock.acquireIdentityLock(second, "index");
         expect(externalLock).toBe(true);
