@@ -1786,6 +1786,7 @@ export async function updateProjectIndex(
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
+  reportSkipped = target !== undefined,
 ): Promise<{ added: number; updated: number; removed: number; chunksCreated: number; cancelled: boolean; skipped?: string }> {
   ensureDynamicLanguages();
 
@@ -1795,7 +1796,7 @@ export async function updateProjectIndex(
   const reclaimed = await reclamationRefusal(resolvedPath, projectId);
   if (reclaimed) {
     onProgress?.(reclaimed);
-    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: reclaimed } : {}) };
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(reportSkipped ? { skipped: reclaimed } : {}) };
   }
 
   // Cross-process lock, taken non-reentrantly; the full-index fallback below
@@ -1811,7 +1812,7 @@ export async function updateProjectIndex(
     const msg = "Another process is already indexing this project, skipping";
     logger.info(msg, { projectPath: resolvedPath });
     onProgress?.(msg);
-    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(reportSkipped ? { skipped: msg } : {}) };
   }
 
   clearPredecessorCancellation(resolvedPath);

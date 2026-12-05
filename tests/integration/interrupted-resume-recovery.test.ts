@@ -155,6 +155,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
 
   beforeEach(async () => {
     process.env = { ...originalEnv, EMBEDDING_DIMENSIONS: String(DIMENSIONS) };
+    delete process.env.SOCRATICODE_PROJECT_ID;
     root = await fsp.mkdtemp(path.join(os.tmpdir(), "socraticode-interrupted-"));
   });
 
@@ -1182,7 +1183,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each(["removed", "indexed"] as const)("hands a repair watcher to the new identity only if its index exists (%s)", async state => {
+  it.each(["removed", "removed at the same path", "indexed"] as const)("hands a repair watcher to the new identity only if its index exists (%s)", async state => {
     const project = path.join(await fsp.realpath(root), "repair-identity");
     await writeFiles(project, { "file.txt": "original" });
     const first = projectIdFromPath(project);
@@ -1198,13 +1199,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(isWatching(project)).toBe(true);
       process.env.SOCRATICODE_PROJECT_ID = second;
       await indexProject(project);
-      if (state === "removed") {
-        const secondCheckout = path.join(root, "second-checkout");
-        await writeFiles(secondCheckout, { "file.txt": "same identity" });
+      if (state !== "indexed") {
+        const secondCheckout = state === "removed" ? path.join(root, "second-checkout") : project;
+        if (secondCheckout !== project) await writeFiles(secondCheckout, { "file.txt": "same identity" });
         expect(await handleIndexTool("codebase_remove", { projectPath: secondCheckout })).toContain("Removed index");
       }
       await fsp.writeFile(path.join(project, "file.txt"), "now in the second identity");
-      if (state === "removed") {
+      if (state !== "indexed") {
         expect(await startWatchingAutomatically(project, undefined, second)).toBe(false);
         expect(getWatchedProjects(first)).toContain(project);
         expect(getWatchedProjects(second)).not.toContain(project);
@@ -1328,7 +1329,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each(["resume", "stop", "shutdown"] as const)("handles a pending repair watch after a refused removal (%s)", async action => {
+  it.each(["resume", "stop", "shutdown", "return to original checkout"] as const)("handles a pending repair watch after a refused removal (%s)", async action => {
     const project = path.join(await fsp.realpath(root), "refused-removal-watch");
     await writeFiles(project, { "file.txt": "original" });
     await indexProject(project);
@@ -1359,9 +1360,16 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       if (action === "stop") await handleIndexTool("codebase_watch", { projectPath: project, action: "stop" });
       if (action === "shutdown") await stopAllWatchers();
       await fsp.writeFile(path.join(project, "file.txt"), "changed while removal held the lock");
+      if (action === "return to original checkout") process.env.SOCRATICODE_PROJECT_ID = `${id}-elsewhere`;
       release();
       expect(await removing).toBeNull();
-      if (action === "resume") {
+      if (action === "return to original checkout") {
+        await timer;
+        await vi.waitFor(() => expect(retryTimer.mock.calls.length).toBeGreaterThan(before + 1), { timeout: 4_000 });
+        expect(isWatching(project)).toBe(false);
+        delete process.env.SOCRATICODE_PROJECT_ID;
+      }
+      if (action === "resume" || action === "return to original checkout") {
         await vi.waitFor(async () => {
           expect(isWatching(project)).toBe(true);
           expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("changed while removal held the lock"));
@@ -1374,6 +1382,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("original"));
       }
     } finally {
+      delete process.env.SOCRATICODE_PROJECT_ID;
       release();
       const acquired = await removing;
       await acquired?.release();
@@ -1527,7 +1536,44 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each(["graph", "context"])("retains a live watcher when a busy %s lock refuses explicit removal", async operation => {
+  it("retries an ordinary watcher edit after a removal barrier refuses deletion", async () => {
+    const project = path.join(await fsp.realpath(root), "ordinary-refusal");
+    await writeFiles(project, { "file.txt": "initial" });
+    await indexProject(project);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const id = projectIdFromPath(project);
+    const { acquireReclamationBarrier } = await import("../../src/services/reclamation-barrier.js");
+    const logger = (await import("../../src/services/logger.js")).logger;
+    const messages = vi.spyOn(logger, "info");
+    let entered!: () => void;
+    let resume!: () => void;
+    const atBarrier = new Promise<void>(r => { entered = r; });
+    const gate = new Promise<void>(r => { resume = r; });
+    let removal: Promise<unknown> | undefined;
+    try {
+      expect(await startWatchingAutomatically(project)).toBe(true);
+      removal = acquireReclamationBarrier(id, async () => { entered(); await gate; return false; });
+      await atBarrier;
+      await fsp.writeFile(path.join(project, "file.txt"), "one edit");
+      await vi.waitFor(() => expect(messages).toHaveBeenCalledWith(expect.stringContaining("Refusing to index:"), {
+        projectPath: project,
+      }), { timeout: 12_000, interval: 100 });
+      resume();
+      expect(await removal).toBeNull();
+      await vi.waitFor(async () => expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("one edit")), {
+        timeout: 12_000, interval: 100,
+      });
+    } finally {
+      resume();
+      await removal;
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      messages.mockRestore();
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each(["graph", "context", "index"])("retains a live watcher when a busy %s lock refuses explicit removal", async operation => {
     const project = path.join(await fsp.realpath(root), "active-refused-removal");
     await writeFiles(project, { "file.txt": "before refusal" });
     await indexProject(project);

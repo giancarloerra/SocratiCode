@@ -40,9 +40,13 @@ import { assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamati
 /** Active subscriptions per project path */
 const subscriptions = new Map<string, AsyncSubscription & {
   readonly projectId: string;
+  readonly repairId: string | undefined;
   scheduleUpdate(): void;
   useProjectId(projectId: string): void;
 }>();
+
+/** Serialize native registrations for one checkout, even when they use different index identities. */
+const attaching = new Map<string, Promise<void>>();
 
 /** Track a repair from its first registration attempt through any deferred retry. */
 const repairWatchStarts = new Map<string, {
@@ -235,11 +239,11 @@ function buildIgnoreGlobs(): string[] {
   ];
 }
 
-class WatchLockChangedError extends Error {}
+class RetryRepairWatch extends Error {}
 
-/** Both cases can leave an existing index without a watcher after a removal attempt. */
+/** A busy removal or a changed checkout can temporarily prevent a repair from acquiring its watcher. */
 function shouldRetryRepairWatch(error: unknown): boolean {
-  return error instanceof ReclamationBarrierError || error instanceof WatchLockChangedError;
+  return error instanceof ReclamationBarrierError || error instanceof RetryRepairWatch;
 }
 
 /**
@@ -257,9 +261,25 @@ export async function startWatching(
   repairProjectId?: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
-  if (signal?.aborted) return false;
   const resolvedPath = path.resolve(projectPath);
+  if (watcherStops.has(resolvedPath) || watcherStops.has(allWatchers)) return false;
+  const previous = attaching.get(resolvedPath) ?? Promise.resolve();
+  const attempt = previous.then(() => attachWatcher(resolvedPath, onProgress, requireExistingIndex, repairProjectId, signal));
+  const clear = () => { if (attaching.get(resolvedPath) === done) attaching.delete(resolvedPath); };
+  // The caller receives the attempt's own error. Later registrations wait for its cleanup.
+  const done: Promise<void> = attempt.then(clear, clear);
+  attaching.set(resolvedPath, done);
+  return attempt;
+}
 
+async function attachWatcher(
+  resolvedPath: string,
+  onProgress: ((message: string) => void) | undefined,
+  requireExistingIndex: boolean,
+  repairProjectId?: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted || watcherStops.has(resolvedPath) || watcherStops.has(allWatchers)) return false;
   const watcherMode = getWatcherMode();
   if (watcherMode === "off" || watcherMode === "git") {
     const message = `File watcher disabled by SOCRATICODE_WATCHER=${watcherMode}`;
@@ -274,8 +294,11 @@ export async function startWatching(
     return true;
   }
   const projectId = projectIdFromPath(resolvedPath);
-  if (repairProjectId !== undefined && repairProjectId !== projectId) return false;
-  if (existing?.projectId === projectId) return true;
+  if (repairProjectId !== undefined && repairProjectId !== projectId) throw new RetryRepairWatch("Waiting for the original repair checkout");
+  if (existing?.projectId === projectId) {
+    existing.useProjectId(projectId);
+    return true;
+  }
 
   try {
     await assertNoReclamationBarrier(projectId);
@@ -293,9 +316,10 @@ export async function startWatching(
   if (!lockAcquired && repairProjectId !== undefined) {
     // A removal may have won since the first check, or released its locks
     // already. Only a still-held native watcher's ownership covers this repair.
-    const held = await isProjectIdentityLocked(projectId, "watch");
     await assertNoReclamationBarrier(projectId);
-    if (!held || !watchLockRecordsWatcher(projectId)) throw new WatchLockChangedError("File watcher lock changed during repair registration");
+    if (!watchLockRecordsWatcher(projectId) || !await isProjectIdentityLocked(projectId, "watch")) {
+      throw new RetryRepairWatch("File watcher lock changed during repair registration");
+    }
   }
   if (!lockAcquired) {
     logger.info("Another process is already watching this project, skipping", { projectPath: resolvedPath });
@@ -307,7 +331,10 @@ export async function startWatching(
     // A delayed automatic start may only watch an index that still exists.
     if (requireExistingIndex) {
       const info = await getCollectionInfo(collectionName(projectId));
-      if (info === null || signal?.aborted || (repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== projectId)) {
+      if (!signal?.aborted && repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== projectId) {
+        throw new RetryRepairWatch("Waiting for the original repair checkout");
+      }
+      if (info === null || signal?.aborted) {
         await releaseProjectLock(resolvedPath, "watch", projectId);
         return false;
       }
@@ -347,7 +374,10 @@ export async function startWatching(
     let extensionLanguageMap: Map<string, string> | null = null;
 
     async function updateWatchedProject() {
-      if (repairId === undefined) return updateProjectIndex(resolvedPath, onProgress);
+      if (repairId === undefined) {
+        // Keep normal branch discovery, but retry this event if removal temporarily blocks the update.
+        return updateProjectIndex(resolvedPath, onProgress, undefined, undefined, true);
+      }
       const currentId = projectIdFromPath(resolvedPath);
       if (currentId !== repairId) {
         await startWatchingAutomatically(resolvedPath, onProgress, currentId);
@@ -482,13 +512,13 @@ export async function startWatching(
           }
           if (extensionLanguageMap === null) {
             try {
-              const ownerDuringLookup = repairId;
+              const filterDuringLookup = ig;
               const collection = collectionName(repairId ?? projectIdFromPath(resolvedPath));
               const collectionInfo = await getCollectionInfo(collection);
               const storedProfile = collectionInfo === null
                 ? null
                 : await loadProjectEffectiveProfile(collection);
-              if (ownerDuringLookup !== repairId) {
+              if (filterDuringLookup !== ig) {
                 scheduleUpdate();
                 return;
               }
@@ -585,12 +615,15 @@ export async function startWatching(
 
     const subscription = {
       get projectId() { return repairId ?? projectId; },
+      get repairId() { return repairId; },
       scheduleUpdate,
       useProjectId(nextId: string) {
+        if (repairId === nextId) return;
+        const transferred = (repairId ?? projectId) !== nextId;
         ig = createIgnoreFilter(resolvedPath);
         repairId = nextId;
         extensionLanguageMap = null;
-        scheduleUpdate();
+        if (transferred) scheduleUpdate();
       },
       unsubscribe: async () => {
         // Invalidate this closure before awaiting the native unsubscribe. An
@@ -614,6 +647,7 @@ export async function startWatching(
   } catch (err) {
     // Release lock if subscription failed
     await releaseProjectLock(resolvedPath, "watch", projectId);
+    if (err instanceof RetryRepairWatch) throw err;
     const message = err instanceof Error ? err.message : String(err);
     logger.error("Failed to start file watcher", { projectPath: resolvedPath, error: message });
     onProgress?.(`Failed to start watching ${resolvedPath}: ${message}`);
@@ -629,7 +663,7 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
   const previous = repairWatchStarts.get(resolved);
   if (previous?.projectId === projectId && !previous.controller.signal.aborted) return previous.first;
   // An earlier checkout can report its repair after this checkout already queued one.
-  if (previous && projectIdFromPath(resolved) !== projectId) return Promise.resolve(false);
+  if (projectIdFromPath(resolved) !== projectId) return Promise.resolve(false);
   previous?.controller.abort();
   const controller = new AbortController();
   const { signal } = controller;
@@ -728,6 +762,7 @@ export function stopWatching(projectPath: string): Promise<void> {
       pending.controller.abort();
       await pending.done;
     }
+    await attaching.get(resolvedPath);
     const subscription = subscriptions.get(resolvedPath);
     if (!subscription) return;
     await subscription.unsubscribe();
@@ -747,7 +782,7 @@ export function stopWatching(projectPath: string): Promise<void> {
 /** Stop all active watchers and pending repair registrations. */
 export function stopAllWatchers(): Promise<void> {
   return runWatcherStop(allWatchers, async () => {
-    const paths = new Set([...subscriptions.keys(), ...repairWatchStarts.keys()]);
+    const paths = new Set([...subscriptions.keys(), ...repairWatchStarts.keys(), ...attaching.keys()]);
     const results = await Promise.allSettled([...paths].map(stopWatching));
     const failures = results.filter(result => result.status === "rejected");
     if (failures.length === 1) throw failures[0].reason;
@@ -755,9 +790,10 @@ export function stopAllWatchers(): Promise<void> {
   });
 }
 
-/** Check if a specific project is being watched */
-export function isWatching(projectPath: string): boolean {
-  return subscriptions.has(path.resolve(projectPath));
+/** For removal, an ordinary watcher can write the current checkout, while a repair watcher owns only its target. */
+export function isWatching(projectPath: string, removalProjectId?: string): boolean {
+  const subscription = subscriptions.get(path.resolve(projectPath));
+  return !!subscription && (removalProjectId === undefined || subscription.repairId === undefined || subscription.repairId === removalProjectId);
 }
 
 /** Get list of currently watched project paths */

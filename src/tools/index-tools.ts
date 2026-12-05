@@ -418,7 +418,7 @@ export async function handleIndexTool(
         if (remoteWatcherSignaled) lines.push("  The other watcher was sent a stop signal. If it stopped, run codebase_watch with action=start from its original checkout.");
         return lines.join("\n");
       }
-      const barrier = await acquireReclamationBarrier(projectId, async () => {
+      const barrier = await acquireReclamationBarrier(projectId, async operation => {
         // How long to wait for a SIGTERM'd cross-process to release its lock
         const LOCK_RELEASE_TIMEOUT_MS = 10_000;
         // How long to wait for a same-process batch to drain after cancellation.
@@ -444,35 +444,39 @@ export async function handleIndexTool(
           });
         }
 
-        // A native subscription may still be attaching under the watch lock.
-        // Drain it and any running watcher for this identity before deletion.
-        const watchDeadline = Date.now() + LOCK_RELEASE_TIMEOUT_MS;
-        while (true) {
-          for (const watched of new Set([resolved, ...getWatchedProjects(projectId)])) {
-            if (isWatching(watched)) {
-              await stopWatching(watched);
-              stoppedWatchers.add(watched);
+        if (operation === "watch") {
+          // All other writer locks are reserved before stopping a local or remote watcher.
+          // A native subscription may still be attaching under the watch lock.
+          // Drain it and any running watcher for this identity before deletion.
+          const watchDeadline = Date.now() + LOCK_RELEASE_TIMEOUT_MS;
+          while (true) {
+            for (const watched of new Set([resolved, ...getWatchedProjects(projectId)])) {
+              if (isWatching(watched, projectId)) {
+                await stopWatching(watched);
+                stoppedWatchers.add(watched);
+              }
+            }
+            if (!holdsProjectLock(resolved, "watch", projectId)) break;
+            if (Date.now() >= watchDeadline) {
+              refusal = `Cannot remove index for ${projectPath}: the local watcher is still attaching or stopping. Retry after it stops.`;
+              return false;
+            }
+            await new Promise(resolve => setTimeout(resolve, 200));
+          }
+
+          // Stop the native watcher in the other process.
+          if (await isProjectIdentityLocked(projectId, "watch")) {
+            const { terminated, pid } = await terminateLockHolder(resolved, "watch", projectId);
+            if (terminated) {
+              logger.info("Sent SIGTERM to cross-process watcher before remove", { pid, projectPath: resolved });
+              remoteWatcherSignaled = true;
+              await waitForLockRelease("watch");
             }
           }
-          if (!holdsProjectLock(resolved, "watch", projectId)) break;
-          if (Date.now() >= watchDeadline) {
-            refusal = `Cannot remove index for ${projectPath}: the local watcher is still attaching or stopping. Retry after it stops.`;
-            return false;
-          }
-          await new Promise(resolve => setTimeout(resolve, 200));
+          return true;
         }
 
-        // 1b. Terminate watcher in another process (cross-process)
-        if (await isProjectIdentityLocked(projectId, "watch")) {
-          const { terminated, pid } = await terminateLockHolder(resolved, "watch", projectId);
-          if (terminated) {
-            logger.info("Sent SIGTERM to cross-process watcher before remove", { pid, projectPath: resolved });
-            remoteWatcherSignaled = true;
-            await waitForLockRelease("watch");
-          }
-        }
-
-        // 2a. Cancel same-process indexing and drain.
+        // Cancel in-process indexing and let its writes finish.
         // Track whether indexing was in-flight in THIS process so we do not
         // fall through to the cross-process path below (getLockHolderPid
         // explicitly guards against returning our own PID, so terminateLockHolder
@@ -501,9 +505,9 @@ export async function handleIndexTool(
           }
         }
 
-        // 2b. Terminate indexing in another process (cross-process only — skip if we
+        // Terminate indexing in another process. Skip this if we
         // already handled it in-process, because terminateLockHolder cannot signal our
-        // own PID and would otherwise log a misleading "failed to terminate" warning).
+        // own PID and would otherwise log a misleading "failed to terminate" warning.
         if (!wasIndexingInThisProcess && (await isProjectIdentityLocked(projectId, "index"))) {
           const { terminated, pid } = await terminateLockHolder(resolved, "index", projectId);
           if (terminated) {

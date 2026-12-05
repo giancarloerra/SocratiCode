@@ -58,7 +58,7 @@ export interface ReclamationBarrier {
 /** Take the barrier for an identity, or null when a writer holds any lock it needs; partial acquisition is undone. */
 export async function acquireReclamationBarrier(
   projectId: string,
-  drainWriters?: () => Promise<boolean>,
+  drainWriters?: (operation: "index" | "watch") => Promise<boolean>,
   awaitExistingGraph?: () => Promise<void>,
 ): Promise<ReclamationBarrier | null> {
   if (heldBarriers.has(projectId)) return null;
@@ -82,9 +82,9 @@ export async function acquireReclamationBarrier(
   for (const operation of operations) {
     try {
       if (operation === "graph" && awaitExistingGraph) await awaitExistingGraph();
-      if (operation === "index" && drainWriters) {
+      if (drainWriters && (operation === "index" || (operation === "watch" && awaitExistingGraph))) {
         if (compromised) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
-        if (!await drainWriters()) {
+        if (!await drainWriters(operation)) {
           await undo();
           return null;
         }

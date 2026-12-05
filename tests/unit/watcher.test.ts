@@ -224,10 +224,14 @@ describe("watcher (unit)", () => {
       await expect(withRepairWatcher(TEST_PROJECT, Promise.reject(repair))).rejects.toBe(repair);
     });
 
-    it.each(["released", "removal", "watcher"] as const)("distinguishes a contended %s owner and catches up if registration was delayed", async owner => {
+    it.each(["released", "removal", "watcher", "released during inspection"] as const)("distinguishes a contended %s owner and catches up if registration was delayed", async owner => {
       const locks = await import("../../src/services/lock.js");
-      const inspect = vi.spyOn(locks, "isProjectIdentityLocked").mockImplementation(async (_id, op) => op === "watch" && owner !== "released");
-      vi.mocked(locks.watchLockRecordsWatcher).mockReturnValue(owner === "watcher");
+      let held = owner !== "released";
+      const inspect = vi.spyOn(locks, "isProjectIdentityLocked").mockImplementation(async (_id, op) => op === "watch" && held);
+      vi.mocked(locks.watchLockRecordsWatcher).mockImplementation(() => {
+        if (owner === "released during inspection") held = false;
+        return owner === "watcher" || owner === "released during inspection";
+      });
       const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
       const before = retryTimer.mock.calls.length;
       mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
@@ -282,6 +286,101 @@ describe("watcher (unit)", () => {
         mockProjectIdFromPath.mockReturnValue("test-project-id");
         mockCollectionName.mockReturnValue("codebase_test");
         mockLoadProjectEffectiveProfile.mockResolvedValue(null);
+      }
+    });
+
+    it("serializes an ordinary registration with a repair for a different identity at the same path", async () => {
+      const native = (await import("@parcel/watcher")).default;
+      let current = "source-id";
+      mockProjectIdFromPath.mockImplementation(() => current);
+      mockCollectionName.mockImplementation(id => id);
+      let entered!: () => void;
+      let resume!: () => void;
+      const atSource = new Promise<void>(r => { entered = r; });
+      const gate = new Promise<void>(r => { resume = r; });
+      mockGetCollectionInfo.mockImplementation(async id => {
+        if (id === "source-id") { entered(); await gate; }
+        return { pointsCount: 1 };
+      });
+      const ordinary = startWatchingAutomatically(TEST_PROJECT);
+      try {
+        await atSource;
+        current = "destination-id";
+        const repair = startWatchingAutomatically(TEST_PROJECT, undefined, current);
+        resume();
+        await Promise.all([ordinary, repair]);
+        await vi.waitFor(() => expect(getWatchedProjects(current)).toContain(RESOLVED_PROJECT));
+        expect(native.subscribe).toHaveBeenCalledOnce();
+        await stopWatching(TEST_PROJECT);
+        expect(mockUnsubscribe).toHaveBeenCalledOnce();
+        expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "source-id");
+        expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "destination-id");
+      } finally {
+        resume();
+        await ordinary;
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+        mockCollectionName.mockReturnValue("codebase_test");
+      }
+    });
+
+    it("guards a repair adopted by an ordinary watcher of the same identity", async () => {
+      vi.useFakeTimers();
+      let current = "original-id";
+      mockProjectIdFromPath.mockImplementation(() => current);
+      mockCollectionName.mockImplementation(id => id);
+      mockGetCollectionInfo.mockImplementation(async name => name === "original-id" ? { pointsCount: 1 } : null);
+      try {
+        expect(await startWatchingAutomatically(TEST_PROJECT)).toBe(true);
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, current)).toBe(true);
+        current = "absent-id";
+        await mockSubscribeCallback?.(null, [{ type: "update", path: path.join(RESOLVED_PROJECT, "file.ts") }]);
+        await vi.advanceTimersByTimeAsync(2100);
+        expect(mockGetCollectionInfo).toHaveBeenCalledWith(current);
+        expect(mockUpdateProjectIndex).not.toHaveBeenCalled();
+        expect(getWatchedProjects("original-id")).toContain(RESOLVED_PROJECT);
+      } finally {
+        vi.useRealTimers();
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+        mockCollectionName.mockReturnValue("codebase_test");
+      }
+    });
+
+    it("discards an old profile lookup after transferring away and back to the same identity", async () => {
+      vi.useFakeTimers();
+      const { resolveEffectiveIndexProfile } = await import("../../src/services/index-profile.js");
+      const base = resolveEffectiveIndexProfile("code", null, false);
+      let current = "first-id";
+      mockProjectIdFromPath.mockImplementation(() => current);
+      mockCollectionName.mockImplementation(id => id);
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
+      let entered!: () => void;
+      let resume!: () => void;
+      const pending = new Promise<void>(r => { entered = r; });
+      const gate = new Promise<void>(r => { resume = r; });
+      mockLoadProjectEffectiveProfile.mockImplementationOnce(async () => { entered(); await gate; return base; });
+      mockLoadProjectEffectiveProfile.mockResolvedValue({ ...base, extensionLanguageMap: { ".firstonly": ".ts" } });
+      try {
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, current)).toBe(true);
+        const first = mockSubscribeCallback?.(null, [{ type: "update", path: path.join(RESOLVED_PROJECT, "before.ts") }]);
+        await pending;
+        current = "second-id";
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, current)).toBe(true);
+        current = "first-id";
+        await startWatchingAutomatically(TEST_PROJECT, undefined, current);
+        await vi.waitFor(() => expect(getWatchedProjects(current)).toContain(RESOLVED_PROJECT));
+        resume();
+        await first;
+        await vi.advanceTimersByTimeAsync(2100);
+        mockUpdateProjectIndex.mockClear();
+        await mockSubscribeCallback?.(null, [{ type: "update", path: path.join(RESOLVED_PROJECT, "after.firstonly") }]);
+        await vi.advanceTimersByTimeAsync(2100);
+        expect(mockUpdateProjectIndex).toHaveBeenCalledOnce();
+      } finally {
+        resume();
+        vi.useRealTimers();
+        mockLoadProjectEffectiveProfile.mockResolvedValue(null);
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+        mockCollectionName.mockReturnValue("codebase_test");
       }
     });
 
@@ -356,7 +455,7 @@ describe("watcher (unit)", () => {
         expect.objectContaining({ error: "Qdrant unavailable" }),
       );
       await vi.advanceTimersByTimeAsync(2100);
-      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, undefined);
+      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, undefined, undefined, undefined, true);
       mockUpdateProjectIndex.mockClear();
 
       mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
@@ -366,7 +465,7 @@ describe("watcher (unit)", () => {
       await vi.advanceTimersByTimeAsync(2100);
 
       expect(mockGetCollectionInfo).toHaveBeenCalledTimes(2);
-      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, undefined);
+      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, undefined, undefined, undefined, true);
       vi.useRealTimers();
     });
 
@@ -403,7 +502,7 @@ describe("watcher (unit)", () => {
       ]);
       await vi.advanceTimersByTimeAsync(2100);
 
-      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, undefined);
+      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, undefined, undefined, undefined, true);
       vi.useRealTimers();
     });
 
@@ -607,7 +706,7 @@ describe("watcher (unit)", () => {
       // Fast-forward past the debounce
       await vi.advanceTimersByTimeAsync(2100);
 
-      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, progress);
+      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(RESOLVED_PROJECT, progress, undefined, undefined, true);
       vi.useRealTimers();
     });
 

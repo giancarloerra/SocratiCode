@@ -167,9 +167,9 @@ const mockBarrierRelease = vi.fn(async () => {});
 const mockBarrierCompromised = vi.fn(() => false);
 type FakeBarrier = { isCompromised: () => boolean; release: () => Promise<void> };
 const fakeBarrier = (): FakeBarrier => ({ isCompromised: mockBarrierCompromised, release: mockBarrierRelease });
-const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: () => Promise<boolean>, awaitGraph?: () => Promise<void>): Promise<FakeBarrier | null> => {
+const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: (operation: "index" | "watch") => Promise<boolean>, awaitGraph?: () => Promise<void>): Promise<FakeBarrier | null> => {
   await awaitGraph?.();
-  if (drain && !await drain()) return null;
+  if (drain && (!await drain("index") || !await drain("watch"))) return null;
   return fakeBarrier();
 });
 const mockDropSymbolGraphCache = vi.fn((_identity: string) => {});
@@ -392,7 +392,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
   it("explains how to restore a stopped watcher if exclusive deletion is refused", async () => {
     mockIsWatching.mockReturnValueOnce(true);
     mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
-      await drain?.();
+      await drain?.("watch");
       return null;
     });
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
@@ -408,7 +408,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     const stop = vi.spyOn(gitRefresh, "stopGitRefresh");
     try {
       mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
-        await drain?.();
+        await drain?.("watch");
         return null;
       });
       expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH })).toContain("Cannot remove index");
@@ -453,7 +453,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     mockIsProjectIdentityLocked.mockResolvedValueOnce(true).mockResolvedValue(false);
     mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
     mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
-      await drain?.();
+      await drain?.("watch");
       return null;
     });
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
@@ -475,7 +475,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
       });
       mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
       mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
-        await drain?.();
+        await drain?.("watch");
         return null;
       });
       const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH }).then(
@@ -555,10 +555,12 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
 
   it("SIGTERMs a cross-process watcher and waits for lock release before removing", async () => {
     // Another process is holding the watch lock; releases it after SIGTERM
-    mockIsProjectIdentityLocked
-      .mockResolvedValueOnce(true)   // initial check: watch lock is held
-      .mockResolvedValue(false);     // after SIGTERM: lock released on next poll
-    mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
+    let held = true;
+    mockIsProjectIdentityLocked.mockImplementation(async (_id, operation) => operation === "watch" && held);
+    mockTerminateLockHolder.mockImplementationOnce(async () => {
+      held = false;
+      return { terminated: true, pid: 9999 };
+    });
 
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
 
@@ -569,11 +571,12 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
 
   it("SIGTERMs a cross-process indexing operation and waits for lock release before removing", async () => {
     // Another process is holding the index lock; releases it after SIGTERM
-    mockIsProjectIdentityLocked
-      .mockResolvedValueOnce(false)  // watch lock check: not held
-      .mockResolvedValueOnce(true)   // index lock check: held
-      .mockResolvedValue(false);     // after SIGTERM: lock released on next poll
-    mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 8888 });
+    let held = true;
+    mockIsProjectIdentityLocked.mockImplementation(async (_id, operation) => operation === "index" && held);
+    mockTerminateLockHolder.mockImplementationOnce(async () => {
+      held = false;
+      return { terminated: true, pid: 8888 };
+    });
 
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
 
