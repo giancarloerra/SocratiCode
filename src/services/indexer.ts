@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 
 import { createHash, type Hash } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
+import { constants as fsConstants, statSync } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { callbackify } from "node:util";
@@ -222,6 +222,7 @@ async function persistIndexResult(
   pendingRepairs: boolean,
   layouts: ReadonlyMap<string, string>,
 ): Promise<boolean> {
+  if (!ownsLock() || signal.aborted) return false;
   await saveProjectMetadata(
     collection,
     resolvedPath,
@@ -230,7 +231,7 @@ async function persistIndexResult(
     hashes,
     pendingRepairs ? "in-progress" : "completed",
     effectiveProfile,
-    ownsLock,
+    pendingRepairs ? ownsLock : () => ownsLock() && !signal.aborted,
     layouts,
   );
 
@@ -354,7 +355,8 @@ function chunksNeedingIndex(
     maxChunkChars: profile.maxChunkChars, extensionLanguageMap, indexFormatVersion: profile.indexFormatVersion,
   });
   const expected = createHash("sha256");
-  for (const id of chunks.map(chunk => chunk.id).sort()) expected.update(id).update("\n");
+  const expectedIds = new Set(chunks.map(chunk => chunk.id));
+  for (const id of [...expectedIds].sort()) expected.update(id).update("\n");
   const signature = expected.digest("hex");
   audit.layouts.set(relativePath, `${contentHash}:${signature}`);
   if (sameContent) {
@@ -1073,23 +1075,47 @@ export async function getIndexableFiles(
   extraExts?: Set<string>,
   extensionLanguageMap: Map<string, string> = EXTENSION_LANGUAGE_MAP,
 ): Promise<string[]> {
-  return (await discoverIndexableFiles(projectPath, extraExts, extensionLanguageMap, [])).files;
+  const root = await captureIndexRoot(projectPath);
+  return (await discoverIndexableFiles(projectPath, extraExts, extensionLanguageMap, [], root)).files;
 }
 
-async function discoverIndexableFiles(
-  projectPath: string, extraExts: Set<string> | undefined, extensionLanguageMap: Map<string, string>,
-  indexedPaths: Iterable<string>, target?: GitRefreshTarget,
-) {
+async function captureIndexRoot(projectPath: string, projectId?: string, target?: GitRefreshTarget) {
   const rootBefore = await fsp.stat(projectPath, { bigint: true });
-  async function verifyRoot() {
-    await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
-    const current = await fsp.stat(projectPath, { bigint: true });
+  function verifyIdentity() {
+    if (!target && projectId !== undefined && projectIdFromPath(projectPath) !== projectId) {
+      throw new Error(`Cannot reconcile files: index identity changed at ${projectPath}`);
+    }
+  }
+  function verifyRootStat(current: typeof rootBefore) {
     if (!current.isDirectory()) throw new Error(`Cannot enumerate files: ${projectPath} is not a directory`);
     if (rootBefore.dev !== current.dev || rootBefore.ino !== current.ino) {
       throw new Error(`Cannot reconcile files: ${projectPath} changed during discovery or indexing`);
     }
-    await target?.assertCurrent();
   }
+  async function verifyRoot() {
+    await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
+    verifyRootStat(await fsp.stat(projectPath, { bigint: true }));
+    await target?.assertCurrent();
+    verifyIdentity();
+  }
+  verifyIdentity();
+  return {
+    verifyRoot,
+    verifyAfterMissingFile() {
+      verifyRootStat(statSync(projectPath, { bigint: true }));
+      verifyIdentity();
+    },
+  };
+}
+
+type IndexRoot = Awaited<ReturnType<typeof captureIndexRoot>>;
+
+async function discoverIndexableFiles(
+  projectPath: string, extraExts: Set<string> | undefined, extensionLanguageMap: Map<string, string>,
+  indexedPaths: Iterable<string>, root: IndexRoot,
+) {
+  const { verifyRoot } = root;
+  await verifyRoot();
   const ig = createIgnoreFilter(projectPath);
   const includeDot = (process.env.INCLUDE_DOT_FILES ?? "false").toLowerCase() === "true";
   function withinDiscoveryScope(file: string) {
@@ -1211,6 +1237,7 @@ async function discoverIndexableFiles(
       }
       return true;
     }
+    await verifyRoot();
     let indexable = false;
     try {
       indexable = await isIndexableNow();
@@ -1219,8 +1246,9 @@ async function discoverIndexableFiles(
       if (code !== "ENOENT" && code !== "ENOTDIR") {
         throw new DeferredFileRemoval(`${file}: ${error instanceof Error ? error.message : String(error)}`);
       }
+      // A missing root cannot establish that its child was deleted.
+      root.verifyAfterMissingFile();
     }
-    await verifyRoot();
     if (indexable) throw new DeferredFileRemoval(`${file} is indexable again after discovery; a fresh scan is required`);
   }
   return { files: kept, unavailable, errors, verifyRoot, verifyRemoval };
@@ -1291,6 +1319,7 @@ async function indexProjectLocked(
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
+  capturedRoot?: IndexRoot,
 ): Promise<{ filesIndexed: number; chunksCreated: number; cancelled: boolean }> {
   const resolvedPath = path.resolve(projectPath);
   const progress: IndexingProgress = {
@@ -1304,6 +1333,7 @@ async function indexProjectLocked(
 
   try {
   await target?.assertCurrent();
+  const root = capturedRoot ?? await captureIndexRoot(resolvedPath, projectId, target);
   const collection = collectionName(projectId);
   const hashes = await getProjectHashes(projectId, collection, resolvedPath);
 
@@ -1372,7 +1402,7 @@ async function indexProjectLocked(
   // ── Phase 1: Scan and chunk files ──
   progress.phase = "scanning files";
   const { files, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
-    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
+    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), root,
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
@@ -1824,6 +1854,7 @@ export async function updateProjectIndex(
 
   try {
   await target?.assertCurrent();
+  const root = await captureIndexRoot(resolvedPath, projectId, target);
   invalidateProjectHashesForIdentity(projectId);
   const collection = collectionName(projectId);
   const hashes = await getProjectHashes(projectId, collection, resolvedPath);
@@ -1848,7 +1879,7 @@ export async function updateProjectIndex(
     }
     // Collection truly doesn't exist or is empty — safe to do a full index
     onProgress?.("No existing index found, performing full index...");
-    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, signal, onProgress, extraExtensions, target);
+    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, signal, onProgress, extraExtensions, target, root);
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
@@ -1861,7 +1892,7 @@ export async function updateProjectIndex(
       collection,
       pointsCount: info.pointsCount,
     });
-    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, signal, onProgress, extraExtensions, target);
+    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, signal, onProgress, extraExtensions, target, root);
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
@@ -1888,7 +1919,7 @@ export async function updateProjectIndex(
   // ── Phase 1: Scan files and identify changes ──
   progress.phase = "scanning for changes";
   const { files: currentFiles, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
-    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
+    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), root,
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };

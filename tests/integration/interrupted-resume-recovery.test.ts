@@ -50,7 +50,7 @@ vi.mock("../../src/services/embeddings.js", async (importOriginal) => {
 
 const { collectionName, contextCollectionName, graphCollectionName, projectIdFromPath } = await import("../../src/config.js");
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
-const { getLastCompleted, hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
+const { chunkFileContent, getIndexingProgress, getLastCompleted, hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
 const { gitRefreshTarget, readGitState } = await import("../../src/services/git-state.js");
 const { git } = await import("../helpers/git.js");
@@ -1060,6 +1060,137 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await getClient().deleteCollection(collection);
       await updateProjectIndex(project);
       expect(await listIndexedFilePaths(collection)).toEqual(new Set(["keep.txt", "indented.txt"]));
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("leaves a healthy HEEx file alone when template regions share a stored point ID", async () => {
+    const project = path.join(root, "same-line-regions");
+    const file = "view.heex";
+    const source = "<section>one</section><section>\n" + Array.from({ length: 125 }, (_, i) => `<p>${i}</p>`).join("\n") + "\n</section>";
+    const { ensureElixirTemplateParsers } = await import("../../src/services/elixir-templates.js");
+    expect(await ensureElixirTemplateParsers()).toBe(true);
+    const chunks = chunkFileContent(path.join(project, file), file, source);
+    expect(new Set(chunks.map(c => c.id)).size).toBeLessThan(chunks.length);
+    await writeFiles(project, { [file]: source });
+    try {
+      await indexProject(project);
+      vi.mocked(generateEmbeddings).mockClear();
+      expect((await updateProjectIndex(project)).updated).toBe(0);
+      expect(generateEmbeddings).not.toHaveBeenCalled();
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each(["branch", "directory"] as const)("preserves the selected index if the %s changes during its audit", async change => {
+    process.env.SOCRATICODE_BRANCH_AWARE = String(change === "branch");
+    const project = path.join(root, "selected-branch");
+    const original = path.join(root, "original-directory");
+    await writeFiles(project, { "main.txt": "only on main", "both.txt": "both branches" });
+    git(project, "init", "-b", "main");
+    git(project, "add", ".");
+    git(project, "commit", "-m", "Initial files");
+    git(project, "checkout", "-b", "other");
+    git(project, "rm", "main.txt");
+    git(project, "commit", "-m", "Remove main file on other branch");
+    git(project, "checkout", "main");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await indexProject(project);
+      const profile = await loadProjectEffectiveProfile(collection);
+      const hashes = await loadProjectHashes(collection);
+      if (!profile || !hashes) throw new Error("Missing fixture metadata");
+      hashes.delete("main.txt");
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      const client = getClient();
+      const scroll = client.scroll.bind(client);
+      let switched = false;
+      const audit = vi.spyOn(client, "scroll").mockImplementation(async (name, request) => {
+        const result = await scroll(name, request);
+        if (name === collection && !switched) {
+          switched = true;
+          if (change === "branch") {
+            git(project, "checkout", "other");
+          } else {
+            await fsp.rename(project, original);
+            await writeFiles(project, { "both.txt": "replacement directory" });
+          }
+        }
+        return result;
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/checkout changed|index identity changed|changed during discovery/i);
+        expect(switched).toBe(true);
+        expect(await listIndexedFilePaths(collection)).toContain("main.txt");
+      } finally {
+        audit.mockRestore();
+      }
+    } finally {
+      if (await exists(original)) {
+        await fsp.rename(project, path.join(root, "replacement-directory"));
+        await fsp.rename(original, project);
+      } else {
+        git(project, "checkout", "main");
+      }
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("preserves a file restored during the final root check before deleting its points", async () => {
+    const project = path.join(root, "restored-before-delete");
+    const collection = collectionName(projectIdFromPath(project));
+    const file = path.join(project, "tracked.txt");
+    await writeFiles(project, { "tracked.txt": "original" });
+    try {
+      await indexProject(project);
+      await fsp.unlink(file);
+      const access = fsp.access.bind(fsp);
+      let restored = false;
+      const check = vi.spyOn(fsp, "access").mockImplementation(async (target, mode) => {
+        await access(target, mode);
+        if (!restored && target === project && getIndexingProgress(project)?.phase === "removing deleted files") {
+          restored = true;
+          await fsp.writeFile(file, "original");
+        }
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/indexable again/);
+        expect(restored).toBe(true);
+        expect(await listIndexedFilePaths(collection)).toContain("tracked.txt");
+      } finally {
+        check.mockRestore();
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("does not submit a completed checkpoint after a stop at write admission through %p", async run => {
+    const project = path.join(root, "stop-before-completion");
+    await writeFiles(project, { "file.txt": "source" });
+    try {
+      await indexProject(project);
+      const db = await import("../../src/services/qdrant.js");
+      const save = db.saveProjectMetadata;
+      let stopped = false;
+      const metadata = vi.spyOn(db, "saveProjectMetadata").mockImplementation(async (...args) => {
+        if (args[5] === "completed") stopped = requestCancellation(project);
+        return save(...args);
+      });
+      const client = getClient();
+      const writes = vi.spyOn(client, "upsert");
+      try {
+        expect((await run(project)).cancelled).toBe(true);
+        expect(stopped).toBe(true);
+        const completed = writes.mock.calls.some(([, body]) =>
+          "points" in body && body.points.some(point => point.payload?.indexingStatus === "completed"));
+        expect(completed).toBe(false);
+      } finally {
+        writes.mockRestore();
+        metadata.mockRestore();
+      }
     } finally {
       await cleanupTestCollections(project);
     }
