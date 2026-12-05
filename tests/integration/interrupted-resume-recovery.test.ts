@@ -1227,6 +1227,76 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each(["native event", "other writer"] as const)("retains a pending handoff edit during %s", async contention => {
+    const project = path.join(await fsp.realpath(root), "handoff-edit");
+    await writeFiles(project, { "first.txt": "initial" });
+    const first = projectIdFromPath(project);
+    const second = `${first}-other`;
+    const previousId = process.env.SOCRATICODE_PROJECT_ID;
+    const { PendingIndexRepairsError } = await import("../../src/services/indexer.js");
+    const qdrant = await import("../../src/services/qdrant.js");
+    const write = qdrant.upsertPreEmbeddedChunks;
+    const lock = await import("../../src/services/lock.js");
+    let externalLock = false;
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const held = vi.spyOn(qdrant, "upsertPreEmbeddedChunks").mockImplementation(async (name, batch, ...args) => {
+      if (name === collectionName(second) && !entered && batch.some(p => p.payload.contentHash === hashContent("handoff catch-up"))) {
+        entered = true;
+        await gate;
+      }
+      return write(name, batch, ...args);
+    });
+    try {
+      process.env.SOCRATICODE_WATCHER = "auto";
+      process.env.SOCRATICODE_PROJECT_ID = second;
+      await indexProject(project);
+      process.env.SOCRATICODE_PROJECT_ID = first;
+      await indexProject(project);
+      const pending = new PendingIndexRepairsError(["first.txt pending"], first);
+      await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+      process.env.SOCRATICODE_PROJECT_ID = second;
+      if (contention === "other writer") {
+        externalLock = await lock.acquireIdentityLock(second, "index");
+        expect(externalLock).toBe(true);
+      }
+      await fsp.writeFile(path.join(project, "first.txt"), "handoff catch-up");
+      if (externalLock) {
+        // The transferred subscription must retry this event even when its first
+        // attempt finds another writer already holding the destination index lock.
+        await new Promise(resolve => setTimeout(resolve, 5_500));
+        expect(entered).toBe(false);
+        await lock.releaseIdentityLock(second, "index");
+        externalLock = false;
+      }
+      await vi.waitFor(() => expect(entered).toBe(true), { timeout: 15_000, interval: 100 });
+      await fsp.writeFile(path.join(project, "later.txt"), "edit during handoff");
+      // Let the new subscription's native event pass its two-second debounce
+      // while the first write still holds the non-reentrant index lock.
+      await new Promise(resolve => setTimeout(resolve, 3_500));
+      release();
+      await vi.waitFor(async () => {
+        const hashes = await loadProjectHashes(collectionName(second));
+        expect(hashes?.get("first.txt")).toBe(hashContent("handoff catch-up"));
+        expect(hashes?.get("later.txt")).toBe(hashContent("edit during handoff"));
+        expect(isIndexingInProgress(project)).toBe(false);
+      }, { timeout: 15_000, interval: 200 });
+    } finally {
+      release();
+      if (externalLock) await lock.releaseIdentityLock(second, "index");
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false), { timeout: 15_000 });
+      held.mockRestore();
+      for (const id of [first, second]) {
+        process.env.SOCRATICODE_PROJECT_ID = id;
+        await cleanupTestCollections(project);
+      }
+      if (previousId === undefined) delete process.env.SOCRATICODE_PROJECT_ID;
+      else process.env.SOCRATICODE_PROJECT_ID = previousId;
+    }
+  });
+
   it("stops a watcher registered through a second checkout of the removed identity", async () => {
     const first = path.join(await fsp.realpath(root), "first");
     const second = path.join(await fsp.realpath(root), "second");

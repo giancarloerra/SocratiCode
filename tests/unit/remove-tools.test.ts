@@ -28,7 +28,7 @@ vi.mock("../../src/services/logger.js", () => ({
 
 const mockIsIndexingInProgress = vi.fn((_path: string) => false);
 const mockRequestCancellation = vi.fn((_path: string) => true);
-const mockRemoveProjectIndex = vi.fn(async (_path: string) => {});
+const mockRemoveProjectIndex = vi.fn(async (_path: string, _identity?: string, beforeDelete?: () => void) => { beforeDelete?.(); });
 const mockGetIndexingProgress = vi.fn((_path: string) => null);
 const mockSetIndexingProgress = vi.fn((..._args: unknown[]) => {});
 const mockIndexProject = vi.fn(async (..._args: unknown[]) => ({ filesIndexed: 0, chunksCreated: 0, cancelled: false }));
@@ -173,8 +173,8 @@ const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: ()
 });
 const mockDropSymbolGraphCache = vi.fn((_identity: string) => {});
 
-vi.mock("../../src/services/reclamation-barrier.js", () => ({
-  ReclamationBarrierError: class extends Error {},
+vi.mock("../../src/services/reclamation-barrier.js", async importOriginal => ({
+  ...(await importOriginal<typeof import("../../src/services/reclamation-barrier.js")>()),
   acquireReclamationBarrier: (...args: Parameters<typeof mockAcquireReclamationBarrier>) => mockAcquireReclamationBarrier(...args),
   WRITER_OPERATIONS: ["index", "watch", "graph", "context"],
 }));
@@ -409,9 +409,27 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     }
   });
 
+  it("keeps Git monitoring when ownership is lost before the first delete", async () => {
+    const gitRefresh = await import("../../src/services/git-refresh.js");
+    const stop = vi.spyOn(gitRefresh, "stopGitRefresh");
+    try {
+      mockBarrierCompromised.mockReturnValueOnce(true);
+      const removal = handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+      await expect(removal).rejects.toThrow("lock was lost");
+      await expect(removal).rejects.not.toThrow("partially removed");
+      expect(stop).not.toHaveBeenCalled();
+      expect(mockBarrierRelease).toHaveBeenCalledOnce();
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
   it("reports a partial removal and the watcher it stopped when deletion fails", async () => {
     mockIsWatching.mockReturnValueOnce(true);
-    mockRemoveProjectIndex.mockRejectedValueOnce(new Error("metadata storage unavailable"));
+    mockRemoveProjectIndex.mockImplementationOnce(async (_path, _identity, beforeDelete) => {
+      beforeDelete?.();
+      throw new Error("metadata storage unavailable");
+    });
     const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
     await expect(response).rejects.toThrow(/partially removed/i);
     await expect(response).rejects.toThrow(/metadata storage unavailable/);

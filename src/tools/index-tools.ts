@@ -524,18 +524,25 @@ export async function handleIndexTool(
       if (!barrier) {
         return withStoppedWatchers(refusal ?? `Cannot remove index for ${projectPath}: another writer or removal holds a required lock. Retry after it stops.`);
       }
+      let deletionStarted = false;
       try {
         const assertOwned = () => {
           if (barrier.isCompromised()) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
         };
-        stopGitRefresh(resolved);
-        await removeProjectIndex(projectPath, projectId, assertOwned);
+        await removeProjectIndex(projectPath, projectId, () => {
+          assertOwned();
+          if (!deletionStarted) {
+            stopGitRefresh(resolved);
+            deletionStarted = true;
+          }
+        });
         assertOwned();
         return `Removed index for: ${projectPath}`;
       } catch (error) {
         const cause = error instanceof Error ? error.message : String(error);
-        const reason = `The index may be partially removed. Retry codebase_remove to finish. ${cause}`;
-        throw new Error(withStoppedWatchers(reason, true), { cause: error });
+        if (!deletionStarted && !stoppedWatchers.size && !remoteWatcherSignaled) throw error;
+        const reason = deletionStarted ? `The index may be partially removed. Retry codebase_remove to finish. ${cause}` : cause;
+        throw new Error(withStoppedWatchers(reason, deletionStarted), { cause: error });
       } finally {
         await barrier.release();
       }

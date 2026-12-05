@@ -37,7 +37,7 @@ import {
 import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
 
 /** Active subscriptions per project path */
-const subscriptions = new Map<string, AsyncSubscription & { projectId: string }>();
+const subscriptions = new Map<string, AsyncSubscription & { projectId: string; scheduleUpdate(): void }>();
 
 /** Debounce timers per project */
 const debounceTimers = new Map<string, NodeJS.Timeout>();
@@ -315,7 +315,11 @@ export async function startWatching(
         // A retry belongs to the index that failed. Transfer only to an existing index
         // under its own watch lock, so a change cannot recreate a removed collection.
         await stopWatching(resolvedPath);
-        if (!await startWatchingAutomatically(resolvedPath, onProgress, currentId)) return;
+        if (await startWatchingAutomatically(resolvedPath, onProgress, currentId)) {
+          const replacement = subscriptions.get(resolvedPath);
+          if (replacement?.projectId === currentId) replacement.scheduleUpdate();
+        }
+        return;
       }
       return updateProjectIndex(resolvedPath, onProgress, undefined, {
         projectId: currentId,
@@ -353,6 +357,12 @@ export async function startWatching(
 
             const result = await updateWatchedProject();
             if (!result) return;
+            if (result.skipped) {
+              // No files were reconciled. Keep this edit queued for the owner
+              // of this subscription to retry after the competing writer exits.
+              updateRequestedWhileRunning = true;
+              return;
+            }
             onProgress?.(
               `Auto-update: ${result.added} added, ${result.updated} updated, ${result.removed} removed`,
             );
@@ -534,6 +544,7 @@ export async function startWatching(
 
     const subscription = {
       projectId,
+      scheduleUpdate,
       unsubscribe: async () => {
         // Invalidate this closure before awaiting the native unsubscribe. An
         // active update may finish during that await and must not schedule a
