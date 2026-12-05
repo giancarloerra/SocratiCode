@@ -75,6 +75,21 @@ describe("upsertPreEmbeddedChunks partial failure handling", () => {
     expect(upsert).toHaveBeenCalledTimes(phase === "per-point retry" ? 4 : 1);
   });
 
+  it.each([2, 4])("preserves the checkout error before repair write attempt %i", async changedAt => {
+    const { getClient, upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
+    const write = vi.spyOn(getClient(), "upsert").mockRejectedValue(new Error("transport failed"));
+    const changed = new Error("checkout changed");
+    let checks = 0;
+    const verify = async () => { if (++checks === changedAt) throw changed; };
+    try {
+      await expect(upsertPreEmbeddedChunks("codebase_test", [point("one", "src/kept.ts")], () => true, verify))
+        .rejects.toBe(changed);
+      expect(write).toHaveBeenCalledTimes(changedAt - 1);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("throws when a point still fails after the per-point fallback", async () => {
     const { upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
 

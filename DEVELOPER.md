@@ -477,7 +477,7 @@ When `codebase_update` is called:
 
 Each writer reloads the persisted file hashes after acquiring the index lock. For an existing index, it scans Qdrant in pages of 1,000 points, requesting point IDs, relative paths and file hashes. A per-file fingerprint lets subsequent updates reuse the expected chunk IDs when the source, chunker version and stored IDs agree. The first update of an older index computes the expected IDs locally. Healthy files keep their vectors.
 
-For an inconsistent file, the writer prepares and upserts the replacement chunks before pruning obsolete point IDs. A checkpoint keeps interrupted repairs pending. If a source file cannot be read, the writer preserves its stored points, processes the other files, and reports the error. Once the file is readable, an ordinary `codebase_update` retries it. Git-triggered cleanup rechecks the captured checkout before deleting points.
+For an inconsistent file, the writer prepares and upserts the replacement chunks before pruning obsolete point IDs. A checkpoint keeps interrupted repairs pending. If a file awaiting repair cannot be read, the writer preserves its stored points, processes the other files, and reports the error. Once the file is readable, an ordinary `codebase_update` retries it. Git-triggered cleanup rechecks the captured checkout before deleting points.
 
 ---
 

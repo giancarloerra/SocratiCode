@@ -25,12 +25,13 @@ import { ensureQdrantClientCompatibility } from "./qdrant-client-compat.js";
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 500;
 
-/** Retry an async operation with exponential backoff */
+/** Retry transport failures. A failed precondition bypasses retries and recovery. */
 async function withRetry<T>(
   operation: () => Promise<T>,
   label: string,
   maxRetries = MAX_RETRIES,
   beforeAttempt?: () => Promise<void>,
+  onExhausted?: (error: unknown) => Promise<T>,
 ): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
@@ -48,6 +49,7 @@ async function withRetry<T>(
       }
     }
   }
+  if (onExhausted) return onExhausted(lastError);
   throw lastError;
 }
 
@@ -853,6 +855,7 @@ export async function upsertPreEmbeddedChunks(
     payload: Record<string, unknown>;
   }>,
   ownsLock?: () => boolean,
+  verifySource?: () => Promise<void>,
 ): Promise<void> {
   if (points.length === 0) return;
 
@@ -873,50 +876,55 @@ export async function upsertPreEmbeddedChunks(
 
   let totalSkipped = 0;
   const skippedPaths = new Set<string>();
+  const verify = verifySource && (async () => {
+    if (!ownsLock || ownsLock()) await verifySource();
+  });
 
   // Upsert in batches of 100, with per-point fallback on failure
   for (let i = 0; i < namedPoints.length; i += 100) {
     if (ownsLock && !ownsLock()) return;
     const batch = namedPoints.slice(i, i + 100);
     const batchLabel = `Qdrant upsert batch ${Math.floor(i / 100) + 1}`;
-    try {
-      await withRetry(
-        async () => {
-          if (!ownsLock || ownsLock()) await qdrant.upsert(collectionName, { points: batch, wait: true });
-        },
-        batchLabel,
-      );
-    } catch (batchErr) {
-      // Batch failed after retries — fall back to one-by-one to isolate the bad point(s)
-      logger.warn(`${batchLabel} failed, falling back to per-point upsert to isolate failures`, {
-        error: batchErr instanceof Error ? batchErr.message : String(batchErr),
-        pointCount: batch.length,
-      });
-      let skipped = 0;
-      for (const point of batch) {
-        if (ownsLock && !ownsLock()) return;
-        try {
-          await qdrant.upsert(collectionName, { points: [point], wait: true });
-        } catch (pointErr) {
-          skipped++;
-          const filePath = point.payload?.relativePath ?? point.payload?.filePath ?? point.id;
-          // Record the owning file so the caller can leave its hash untouched
-          // and re-index it on the next pass.
-          if (typeof point.payload?.relativePath === "string") {
-            skippedPaths.add(point.payload.relativePath);
+    await withRetry(
+      async () => {
+        if (!ownsLock || ownsLock()) await qdrant.upsert(collectionName, { points: batch, wait: true });
+      },
+      batchLabel,
+      MAX_RETRIES,
+      verify,
+      async batchErr => {
+        // Batch failed after retries — fall back to one-by-one to isolate the bad point(s)
+        logger.warn(`${batchLabel} failed, falling back to per-point upsert to isolate failures`, {
+          error: batchErr instanceof Error ? batchErr.message : String(batchErr),
+          pointCount: batch.length,
+        });
+        let skipped = 0;
+        for (const point of batch) {
+          if (verify) await verify();
+          if (ownsLock && !ownsLock()) return;
+          try {
+            await qdrant.upsert(collectionName, { points: [point], wait: true });
+          } catch (pointErr) {
+            skipped++;
+            const filePath = point.payload?.relativePath ?? point.payload?.filePath ?? point.id;
+            // Record the owning file so the caller can leave its hash untouched
+            // and re-index it on the next pass.
+            if (typeof point.payload?.relativePath === "string") {
+              skippedPaths.add(point.payload.relativePath);
+            }
+            logger.warn(`Skipping point that failed upsert`, {
+              pointId: point.id,
+              filePath: String(filePath),
+              error: pointErr instanceof Error ? pointErr.message : String(pointErr),
+            });
           }
-          logger.warn(`Skipping point that failed upsert`, {
-            pointId: point.id,
-            filePath: String(filePath),
-            error: pointErr instanceof Error ? pointErr.message : String(pointErr),
-          });
         }
-      }
-      if (skipped > 0) {
-        logger.warn(`${batchLabel}: ${skipped}/${batch.length} points skipped due to errors`);
-      }
-      totalSkipped += skipped;
-    }
+        if (skipped > 0) {
+          logger.warn(`${batchLabel}: ${skipped}/${batch.length} points skipped due to errors`);
+        }
+        totalSkipped += skipped;
+      },
+    );
   }
 
   if (totalSkipped > 0) {
@@ -956,10 +964,15 @@ async function removeFilePoints(
   });
   const deleted = await withRetry(async () => {
     if (canDelete && !canDelete()) return false;
-    await qdrant.delete(collectionName, {
-      ...(waitForCompletion ? { wait: true } : {}),
-      filter: { must: [{ key: "relativePath", match: { value: relativePath } }, ...(ids ? [{ has_id: ids }] : [])] },
-    });
+    try {
+      await qdrant.delete(collectionName, {
+        ...(waitForCompletion ? { wait: true } : {}),
+        filter: { must: [{ key: "relativePath", match: { value: relativePath } }, ...(ids ? [{ has_id: ids }] : [])] },
+      });
+    } catch (error) {
+      if (canDelete && !canDelete()) return false;
+      throw error;
+    }
     return true;
   }, "Qdrant delete chunks", MAX_RETRIES, verify);
   if (deleted && verify) await verify();

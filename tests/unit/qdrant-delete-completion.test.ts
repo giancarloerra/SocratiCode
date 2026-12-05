@@ -68,6 +68,17 @@ describe("file deletion completion", () => {
     expect(deletePoints).toHaveBeenCalledTimes(1);
   });
 
+  it("stops a guarded deletion if ownership is lost on the last transport attempt", async () => {
+    let ownsLock = true;
+    let attempts = 0;
+    deletePoints.mockImplementation(async () => {
+      if (++attempts === 3) ownsLock = false;
+      throw new Error("connection closed");
+    });
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts", true, () => ownsLock)).resolves.toBe(false);
+    expect(attempts).toBe(3);
+  });
+
   it("propagates a failed completion request instead of reporting deletion success", async () => {
     deletePoints.mockRejectedValue(new Error("Qdrant deletion could not complete"));
     await expect(deleteFileChunks("codebase_fixture", "removed.ts", true)).rejects.toThrow("Qdrant deletion could not complete");

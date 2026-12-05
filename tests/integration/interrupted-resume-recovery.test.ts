@@ -1021,6 +1021,50 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each([indexProject, updateProjectIndex])("keeps stored chunks when the repair checkout is replaced during embedding through %p", async run => {
+    const project = path.join(root, "repair-checkout");
+    const moved = path.join(root, "original-checkout");
+    const { points } = await seedMixedFile(project, "first current version");
+    const before = await points("changed.txt");
+    await fsp.writeFile(path.join(project, "changed.txt"), "another revision");
+    vi.mocked(generateEmbeddings).mockImplementationOnce(async texts => {
+      await fsp.rename(project, moved);
+      await writeFiles(project, { "changed.txt": "replacement checkout" });
+      return texts.map(() => Array.from({ length: DIMENSIONS }, () => 0.2));
+    });
+    try {
+      await expect(run(project)).rejects.toThrow(/changed during discovery or indexing/);
+      expect(await points("changed.txt")).toEqual(before);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("recomputes an empty layout when a recreated collection uses a different chunking profile", async () => {
+    const project = path.join(root, "recreated-index");
+    await writeFiles(project, { "keep.txt": "keep" });
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await indexProject(project);
+      const profile = await loadProjectEffectiveProfile(collection);
+      const hashes = await loadProjectHashes(collection);
+      if (!profile || !hashes) throw new Error("Missing fixture metadata");
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", {
+        ...profile, indexFormatVersion: 1, maxChunkChars: 16,
+      });
+      // The old truncating profile sees only spaces. The new profile retains the text.
+      await writeFiles(project, { "indented.txt": " ".repeat(32) + "visible text" });
+      await updateProjectIndex(project);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set(["keep.txt"]));
+      expect((await loadProjectHashes(collection))?.has("indented.txt")).toBe(true);
+      await getClient().deleteCollection(collection);
+      await updateProjectIndex(project);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set(["keep.txt", "indented.txt"]));
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it("keeps an accepted stop with its writer when another branch starts at the same path", async () => {
     process.env.SOCRATICODE_BRANCH_AWARE = "true";
     const project = path.join(root, "overlapping-branches");

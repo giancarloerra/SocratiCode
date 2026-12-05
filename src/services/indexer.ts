@@ -308,7 +308,7 @@ async function reconcileHashesWithStoredPoints(
   // Only an expected empty layout proves that a tracked file needs no points.
   // Older in-progress manifests can retain an ordinary hash after a deletion.
   const hasManifestOrPoints = hashes.size > 0 || hasExistingData;
-  const interrupted = hasManifestOrPoints && await loadIndexingStatus(collection, layouts) === "in-progress";
+  const interrupted = hasManifestOrPoints && await loadIndexingStatus(collection, collectionExists ? layouts : undefined) === "in-progress";
   if (collectionExists && hasManifestOrPoints) {
     const streams = new Map<string, Hash>();
     await listIndexedFilePaths(collection, undefined, (file, storedHash, id) => {
@@ -1571,7 +1571,8 @@ async function indexProjectLocked(
     // Throws if any point failed after the per-point fallback, so hashes below
     // are only advanced for a batch that landed in full.
     await target?.assertCurrent();
-    await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock).catch((err) => {
+    const verifyRepairSource = fileBatch.some(file => pathsToRepair.has(file.relativePath)) ? verifyRoot : undefined;
+    await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock, verifyRepairSource).catch((err) => {
       // Enrich the error with batch context for debugging
       const fileList = fileBatch.map((f) => f.relativePath).join(", ");
       const msg = err instanceof Error ? err.message : String(err);
@@ -2094,7 +2095,8 @@ export async function updateProjectIndex(
       // Throws if any point failed after the per-point fallback, so hashes below
       // are only advanced for a batch that landed in full.
       await target?.assertCurrent();
-      await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock);
+      const verifyRepairSource = fileBatch.some(file => pathsToRepair.has(file.relativePath)) ? verifyRoot : undefined;
+      await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock, verifyRepairSource);
 
       if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
 
