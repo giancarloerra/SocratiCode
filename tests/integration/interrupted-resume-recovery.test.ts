@@ -1189,9 +1189,38 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     try {
       const { pruneSupersededFileChunks } = await import("../../src/services/qdrant.js");
       expect(await pruneSupersededFileChunks(collection, "changed.txt", new Set(current.map(p => String(p.id))), () => owned, async () => {})).toBe(false);
+      expect(delayed).toHaveBeenCalledTimes(1);
       expect((await points("changed.txt")).find(p => p.id === old.id)).toEqual(old);
     } finally {
       delayed.mockRestore();
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("keeps the repair pending when a delayed mark prevents an obsolete point from being deleted", async () => {
+    const project = path.join(root, "late-repair-mark");
+    const { collection, points, current } = await seedMixedFile(project, "current file");
+    const old = (await points("changed.txt")).find(point => !current.some(p => p.id === point.id));
+    if (!old) throw new Error("Expected an obsolete point");
+    const client = getClient();
+    const remove = client.delete.bind(client);
+    const overlap = vi.spyOn(client, "delete").mockImplementationOnce(async (name, request) => {
+      // A mark submitted by the old owner arrives after the current owner's mark.
+      await client.setPayload(name, {
+        wait: true, points: [old.id], payload: { socraticodePruneToken: "prior-writer" },
+      });
+      return remove(name, request);
+    });
+    try {
+      await expect(updateProjectIndex(project)).rejects.toThrow(/obsolete chunks remain/);
+      expect(overlap).toHaveBeenCalledTimes(1);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      expect((await points("changed.txt")).map(p => p.id)).toContain(old.id);
+      await updateProjectIndex(project);
+      expect(await points("changed.txt")).toEqual(current);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      overlap.mockRestore();
       await cleanupTestCollections(project);
     }
   });
@@ -1226,6 +1255,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(await loadIndexingStatus(collection)).toBe("in-progress");
       await updateProjectIndex(project);
       expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent("restored before pruning"));
+      expect((await points("changed.txt")).map(p => p.payload?.content)).toEqual(["restored before pruning"]);
     } finally {
       intercepted.mockRestore();
       await cleanupTestCollections(project);
@@ -1242,6 +1272,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await fsp.unlink(file);
       const config = await import("../../src/config.js");
       const lookup = config.projectIdFromPath;
+      const deletion = vi.spyOn(getClient(), "delete");
       let checks = 0;
       const identity = vi.spyOn(config, "projectIdFromPath").mockImplementation((dir, branch) => {
         const result = lookup(dir, branch);
@@ -1252,9 +1283,11 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       });
       try {
         await expect(updateProjectIndex(project)).rejects.toThrow(/indexable again/);
+        expect(deletion).not.toHaveBeenCalledWith(collection, expect.anything());
         expect(await listIndexedFilePaths(collection)).toContain("tracked.txt");
       } finally {
         identity.mockRestore();
+        deletion.mockRestore();
       }
     } finally {
       await cleanupTestCollections(project);
@@ -1274,6 +1307,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await indexProject(project);
       await fsp.rename(live, saved);
       const open = fsp.open.bind(fsp);
+      const deletion = vi.spyOn(getClient(), "delete");
       let restored = false;
       let switched = false;
       const probe = vi.spyOn(fsp, "open").mockImplementation(async (candidate, ...args) => {
@@ -1294,11 +1328,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
             renameSync(saved, live);
             restored = true;
           }
-        })).rejects.toThrow(/eligibility check|indexable again/);
+        })).rejects.toThrow(/eligibility check/);
         expect(switched).toBe(true);
+        expect(deletion).not.toHaveBeenCalledWith(collection, expect.anything());
         expect(await listIndexedFilePaths(collection)).toContain("tasks/run-task");
       } finally {
         probe.mockRestore();
+        deletion.mockRestore();
       }
     } finally {
       await cleanupTestCollections(project);

@@ -2,7 +2,9 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { deletePoints, deleteCollection, getCollections, scroll } = vi.hoisted(() => ({ scroll: vi.fn(), deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn() }));
+const { deletePoints, deleteCollection, getCollections, getCollection, scroll } = vi.hoisted(() => ({
+  scroll: vi.fn(), deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn(), getCollection: vi.fn(),
+}));
 
 vi.mock("@qdrant/js-client-rest", () => ({
   QdrantClient: class {
@@ -10,7 +12,7 @@ vi.mock("@qdrant/js-client-rest", () => ({
     delete = deletePoints;
     deleteCollection = deleteCollection;
     getCollections = getCollections;
-    async getCollection() { return { config: {} }; }
+    getCollection = getCollection;
     async setPayload() { return { status: "completed" }; }
   },
 }));
@@ -23,6 +25,28 @@ import { deleteFileChunks, type ProjectReclamationEntry, pruneSupersededFileChun
 describe("file deletion completion", () => {
   beforeEach(() => {
     deletePoints.mockReset().mockResolvedValue({ status: "completed" });
+    getCollection.mockReset().mockResolvedValue({ config: {} });
+  });
+
+  it("reports cancellation when the pending repair configuration read fails after losing ownership", async () => {
+    let ownsLock = true;
+    scroll.mockReset().mockResolvedValue({ points: [{ id: "old" }], next_page_offset: null });
+    getCollection.mockImplementation(async () => {
+      ownsLock = false;
+      throw new Error("connection lost during configuration request");
+    });
+    await expect(pruneSupersededFileChunks("codebase_fixture", "file.ts", new Set(), () => ownsLock, async () => {})).resolves.toBe(false);
+    expect(getCollection).toHaveBeenCalledTimes(1);
+    expect(deletePoints).not.toHaveBeenCalled();
+  });
+
+  it("retries a transient repair configuration failure while ownership is retained", async () => {
+    scroll.mockReset().mockResolvedValue({ points: [], next_page_offset: null })
+      .mockResolvedValueOnce({ points: [{ id: "old" }], next_page_offset: null });
+    getCollection.mockRejectedValueOnce(new Error("temporary configuration read failure"));
+    await expect(pruneSupersededFileChunks("codebase_fixture", "file.ts", new Set(), () => true, async () => {})).resolves.toBe(true);
+    expect(getCollection).toHaveBeenCalledTimes(2);
+    expect(deletePoints).toHaveBeenCalledTimes(1);
   });
 
   it.each(["following page", "retry"] as const)("requests no prune %s after cancellation", async phase => {

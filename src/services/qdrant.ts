@@ -1007,21 +1007,40 @@ export async function pruneSupersededFileChunks(
 ): Promise<boolean> {
   if (!canDelete()) return false;
   await verifySource();
-  let checkedFilter = false;
+  let pruned = false;
   for await (const points of scrollPointPages(collection, false, "List stored file chunk IDs", 1000, "repair", relativePath, canDelete)) {
     if (!canDelete()) return false;
     const ids = points.map(point => point.id).filter(id => !currentIds.has(String(id)));
     if (ids.length === 0) continue;
-    if (!checkedFilter) {
-      const info = await withRetry(() => getClient().getCollection(collection), "Inspect repair filter configuration");
-      const strict = info.config.strict_mode_config;
-      if (!canDelete()) return false;
-      if (strict?.enabled && strict.unindexed_filtering_update === false && !info.payload_schema?.[PRUNE_TOKEN_FIELD]) {
-        await createPayloadIndexIfMissing(collection, PRUNE_TOKEN_FIELD);
-      }
-      checkedFilter = true;
+    if (!pruned) {
+      const configured = await withRetry(async () => {
+        if (!canDelete()) return false;
+        try {
+          const info = await getClient().getCollection(collection);
+          if (!canDelete()) return false;
+          const strict = info.config.strict_mode_config;
+          if (strict?.enabled && strict.unindexed_filtering_update === false && !info.payload_schema?.[PRUNE_TOKEN_FIELD]) {
+            await createPayloadIndexIfMissing(collection, PRUNE_TOKEN_FIELD);
+          }
+          return canDelete();
+        } catch (error) {
+          if (!canDelete()) return false;
+          throw error;
+        }
+      }, "Configure repair filter");
+      if (!configured) return false;
     }
     if (!await removeFilePoints(collection, relativePath, true, canDelete, verifySource, ids)) return false;
+    pruned = true;
+  }
+  // A delayed mark can invalidate a delete filter. Qdrant acknowledges a delete that matches zero points.
+  if (pruned) {
+    for await (const points of scrollPointPages(collection, false, "Verify remaining file chunk IDs", 1000, "repair", relativePath, canDelete)) {
+      if (!canDelete()) return false;
+      if (points.some(point => !currentIds.has(String(point.id)))) {
+        throw new Error(`Cannot complete repair for ${relativePath}: obsolete chunks remain. Run an update to retry.`);
+      }
+    }
   }
   if (!canDelete()) return false;
   await verifySource();
