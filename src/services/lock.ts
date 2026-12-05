@@ -89,6 +89,7 @@ export async function acquireIdentityLock(
   onCompromised?: (err: Error) => void | Promise<void>,
   projectPath: string = projectId,
   reentrant = true,
+  owner?: "reclamation",
 ): Promise<boolean> {
   ensureLockDir();
 
@@ -140,7 +141,8 @@ export async function acquireIdentityLock(
     // Always stamp our PID into the lock file after acquiring it — even if the file
     // already existed with a stale PID from a prior run. getLockHolderPid reads this
     // to identify which process currently owns the lock across process boundaries.
-    fs.writeFileSync(filePath, `${process.pid}\n`, "utf-8");
+    const stamp = operation === "watch" && owner === "reclamation" ? `${process.pid}\nreclamation\n` : `${process.pid}\n`;
+    fs.writeFileSync(filePath, stamp, "utf-8");
 
     heldLocks.set(key, release);
     logger.debug("Acquired project lock", { projectPath, operation, key });
@@ -231,6 +233,16 @@ export class LockInspectionError extends Error {
   ) {
     super(`Could not inspect the ${operation} lock for ${projectId}: ${cause instanceof Error ? cause.message : String(cause)}`);
     this.name = "LockInspectionError";
+  }
+}
+
+/** Called after observing a held watch lock. A native watcher, including older versions, records only its PID. */
+export function watchLockRecordsWatcher(projectId: string): boolean {
+  try {
+    return /^[1-9]\d*$/.test(fs.readFileSync(lockFilePath(identityLockKey(projectId, "watch")), "utf-8").trim());
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw new LockInspectionError(projectId, "watch", error);
   }
 }
 

@@ -514,12 +514,12 @@ export async function handleIndexTool(
           }
         }
 
-        // 3. Wait for any in-flight graph build to finish
+        return true;
+      }, async () => {
         if (isGraphBuildInProgress(resolved)) {
           logger.info("Waiting for in-flight graph build to finish before remove", { projectPath: resolved });
           await awaitGraphBuild(resolved);
         }
-        return true;
       }).catch((error: unknown) => {
         if (!stoppedWatchers.size && !remoteWatcherSignaled) throw error;
         throw new Error(withStoppedWatchers(error instanceof Error ? error.message : String(error)), { cause: error });

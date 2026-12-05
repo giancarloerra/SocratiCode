@@ -59,10 +59,14 @@ export interface ReclamationBarrier {
 export async function acquireReclamationBarrier(
   projectId: string,
   drainWriters?: () => Promise<boolean>,
+  awaitExistingGraph?: () => Promise<void>,
 ): Promise<ReclamationBarrier | null> {
   if (heldBarriers.has(projectId)) return null;
 
-  const operations = [BARRIER_OPERATION, ...WRITER_OPERATIONS];
+  // Explicit removal reserves the non-drainable locks before stopping a native watcher or signalling another process.
+  const operations = awaitExistingGraph
+    ? [BARRIER_OPERATION, "graph", "context", "index", "watch"]
+    : [BARRIER_OPERATION, ...WRITER_OPERATIONS];
   // Flagged before any lock is taken, so a writer in this process is refused throughout the acquisition.
   heldBarriers.add(projectId);
 
@@ -76,6 +80,20 @@ export async function acquireReclamationBarrier(
   };
 
   for (const operation of operations) {
+    try {
+      if (operation === "graph" && awaitExistingGraph) await awaitExistingGraph();
+      if (operation === "index" && drainWriters) {
+        if (compromised) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
+        if (!await drainWriters()) {
+          await undo();
+          return null;
+        }
+        if (compromised) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
+      }
+    } catch (error) {
+      await undo();
+      throw error;
+    }
     let ok = false;
     try {
       // Non-reentrant: a lock this process already holds belongs to a live writer, never to the barrier.
@@ -88,6 +106,7 @@ export async function acquireReclamationBarrier(
         },
         projectId,
         false,
+        "reclamation",
       );
     } catch (err) {
       logger.warn("Reclamation barrier lock acquisition threw", {
@@ -101,18 +120,6 @@ export async function acquireReclamationBarrier(
       return null;
     }
     acquired.push(operation);
-    // Explicit removal stops existing writers after their replacements are
-    // blocked, then acquires the same exclusive locks as other reclamation.
-    if (operation === BARRIER_OPERATION && drainWriters) {
-      try {
-        if (await drainWriters() && !compromised) continue;
-      } catch (error) {
-        await undo();
-        throw error;
-      }
-      await undo();
-      return null;
-    }
   }
 
   return {

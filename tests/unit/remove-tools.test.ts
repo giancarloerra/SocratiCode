@@ -167,7 +167,8 @@ const mockBarrierRelease = vi.fn(async () => {});
 const mockBarrierCompromised = vi.fn(() => false);
 type FakeBarrier = { isCompromised: () => boolean; release: () => Promise<void> };
 const fakeBarrier = (): FakeBarrier => ({ isCompromised: mockBarrierCompromised, release: mockBarrierRelease });
-const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: () => Promise<boolean>): Promise<FakeBarrier | null> => {
+const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: () => Promise<boolean>, awaitGraph?: () => Promise<void>): Promise<FakeBarrier | null> => {
+  await awaitGraph?.();
   if (drain && !await drain()) return null;
   return fakeBarrier();
 });

@@ -47,7 +47,7 @@ vi.mock("../../src/services/logger.js", () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { acquireIdentityLock, holdsIdentityLock, LockInspectionError, releaseAllLocks, releaseIdentityLock } from "../../src/services/lock.js";
+import { acquireIdentityLock, holdsIdentityLock, LockInspectionError, releaseAllLocks, releaseIdentityLock, watchLockRecordsWatcher } from "../../src/services/lock.js";
 import {
   acquireReclamationBarrier,
   assertNoReclamationBarrier,
@@ -104,6 +104,22 @@ describe("acquireReclamationBarrier", () => {
     await barrier?.release();
     expect(isReclamationBarrierHeld(IDENTITY)).toBe(false);
     expect(heldKeys()).toEqual([]);
+  });
+
+  it("stamps reclamation watch locks while leaving native PID records compatible", async () => {
+    const marker = path.join(LOCK_DIR, `${IDENTITY}-watch`);
+    const barrier = await acquireReclamationBarrier(IDENTITY);
+    expect(barrier).not.toBeNull();
+    try {
+      expect(fs.readFileSync(marker, "utf8").split("\n")[0]).toBe(String(process.pid));
+      expect(watchLockRecordsWatcher(IDENTITY)).toBe(false);
+    } finally {
+      await barrier?.release();
+    }
+    expect(watchLockRecordsWatcher(IDENTITY)).toBe(false);
+    expect(await acquireIdentityLock(IDENTITY, "watch")).toBe(true);
+    expect(fs.readFileSync(marker, "utf8")).toBe(`${process.pid}\n`);
+    expect(watchLockRecordsWatcher(IDENTITY)).toBe(true);
   });
 
   it("blocks replacement writers before explicit removal drains the existing owners", async () => {

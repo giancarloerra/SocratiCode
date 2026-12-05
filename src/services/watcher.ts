@@ -28,7 +28,7 @@ import {
   resolveEffectiveIndexProfile,
 } from "./index-profile.js";
 import { FILE_SCAN_BATCH, isIndexingInProgress, PendingIndexRepairsError, updateProjectIndex } from "./indexer.js";
-import { acquireProjectLock, isProjectIdentityLocked, isProjectLocked, releaseProjectLock } from "./lock.js";
+import { acquireProjectLock, isProjectIdentityLocked, isProjectLocked, releaseProjectLock, watchLockRecordsWatcher } from "./lock.js";
 import { logger } from "./logger.js";
 import {
   getCollectionInfo,
@@ -38,7 +38,11 @@ import {
 import { assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamation-barrier.js";
 
 /** Active subscriptions per project path */
-const subscriptions = new Map<string, AsyncSubscription & { projectId: string; scheduleUpdate(): void }>();
+const subscriptions = new Map<string, AsyncSubscription & {
+  readonly projectId: string;
+  scheduleUpdate(): void;
+  useProjectId(projectId: string): void;
+}>();
 
 /** Track a repair from its first registration attempt through any deferred retry. */
 const repairWatchStarts = new Map<string, {
@@ -231,6 +235,13 @@ function buildIgnoreGlobs(): string[] {
   ];
 }
 
+class WatchLockChangedError extends Error {}
+
+/** Both cases can leave an existing index without a watcher after a removal attempt. */
+function shouldRetryRepairWatch(error: unknown): boolean {
+  return error instanceof ReclamationBarrierError || error instanceof WatchLockChangedError;
+}
+
 /**
  * Start watching a project directory for file changes.
  * Uses @parcel/watcher for native OS-level file watching (FSEvents on macOS,
@@ -257,13 +268,14 @@ export async function startWatching(
     return false;
   }
 
-  if (subscriptions.has(resolvedPath)) {
+  const existing = subscriptions.get(resolvedPath);
+  if (existing && repairProjectId === undefined) {
     onProgress?.(`Already watching ${resolvedPath}`);
     return true;
   }
-
   const projectId = projectIdFromPath(resolvedPath);
   if (repairProjectId !== undefined && repairProjectId !== projectId) return false;
+  if (existing?.projectId === projectId) return true;
 
   try {
     await assertNoReclamationBarrier(projectId);
@@ -277,15 +289,13 @@ export async function startWatching(
 
   // Acquire cross-process lock for watching, non-reentrantly: a watch lock
   // this process already holds is another watcher's or reclamation's.
-  const takeWatchLock = () => acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false, projectId });
-  let lockAcquired = await takeWatchLock();
+  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false, projectId });
   if (!lockAcquired && repairProjectId !== undefined) {
-    // A removal can win between the initial barrier check and lock acquisition.
+    // A removal may have won since the first check, or released its locks
+    // already. Only a still-held native watcher's ownership covers this repair.
+    const held = await isProjectIdentityLocked(projectId, "watch");
     await assertNoReclamationBarrier(projectId);
-    if (!await isProjectIdentityLocked(projectId, "watch")) {
-      lockAcquired = await takeWatchLock();
-      if (!lockAcquired) await assertNoReclamationBarrier(projectId);
-    }
+    if (!held || !watchLockRecordsWatcher(projectId)) throw new WatchLockChangedError("File watcher lock changed during repair registration");
   }
   if (!lockAcquired) {
     logger.info("Another process is already watching this project, skipping", { projectPath: resolvedPath });
@@ -293,20 +303,24 @@ export async function startWatching(
     return false;
   }
 
-  // Check under the subscription lock. A delayed automatic start must not
-  // watch an index that has already been removed.
-  if (requireExistingIndex) {
-    const info = await getCollectionInfo(collectionName(projectId)).catch(async error => {
-      await releaseProjectLock(resolvedPath, "watch", projectId);
-      throw error;
-    });
-    if (info === null || signal?.aborted) {
-      await releaseProjectLock(resolvedPath, "watch", projectId);
-      return false;
-    }
-  }
-
   try {
+    // A delayed automatic start may only watch an index that still exists.
+    if (requireExistingIndex) {
+      const info = await getCollectionInfo(collectionName(projectId));
+      if (info === null || signal?.aborted || (repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== projectId)) {
+        await releaseProjectLock(resolvedPath, "watch", projectId);
+        return false;
+      }
+    }
+    if (existing) {
+      // Keep the physical subscription and its event queue. The destination
+      // exists and its watch lock is held before the original lock is released.
+      const originalId = existing.projectId;
+      existing.useProjectId(projectId);
+      await releaseProjectLock(resolvedPath, "watch", originalId);
+      return true;
+    }
+    let watchedId = projectId;
     // Replaceable, not built once: the filter's rules are read off the tree —
     // nested .gitignore files, and the markers a Python or conda environment is
     // recognised by — and the tree changes under a watcher. It is rebuilt after
@@ -334,14 +348,8 @@ export async function startWatching(
     async function updateWatchedProject() {
       if (repairProjectId === undefined) return updateProjectIndex(resolvedPath, onProgress);
       const currentId = projectIdFromPath(resolvedPath);
-      if (currentId !== projectId) {
-        // A retry belongs to the index that failed. Transfer only to an existing index
-        // under its own watch lock, so a change cannot recreate a removed collection.
-        await stopWatching(resolvedPath);
-        if (await startWatchingAutomatically(resolvedPath, onProgress, currentId)) {
-          const replacement = subscriptions.get(resolvedPath);
-          if (replacement?.projectId === currentId) replacement.scheduleUpdate();
-        }
+      if (currentId !== watchedId) {
+        await startWatchingAutomatically(resolvedPath, onProgress, currentId);
         return;
       }
       return updateProjectIndex(resolvedPath, onProgress, undefined, {
@@ -467,13 +475,22 @@ export async function startWatching(
         // crashing the process or silently dropping the batch. Guard the whole
         // body, mirroring the scheduleUpdate debounce ("log but don't crash").
         try {
+          if (repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== watchedId) {
+            scheduleUpdate();
+            return;
+          }
           if (extensionLanguageMap === null) {
             try {
-              const collection = collectionName(projectIdFromPath(resolvedPath));
+              const ownerDuringLookup = watchedId;
+              const collection = collectionName(repairProjectId === undefined ? projectIdFromPath(resolvedPath) : watchedId);
               const collectionInfo = await getCollectionInfo(collection);
               const storedProfile = collectionInfo === null
                 ? null
                 : await loadProjectEffectiveProfile(collection);
+              if (ownerDuringLookup !== watchedId) {
+                scheduleUpdate();
+                return;
+              }
               extensionLanguageMap = profileExtensionLanguageMap(
                 resolveEffectiveIndexProfile(
                   "code",
@@ -566,8 +583,14 @@ export async function startWatching(
     );
 
     const subscription = {
-      projectId,
+      get projectId() { return watchedId; },
       scheduleUpdate,
+      useProjectId(nextId: string) {
+        ig = createIgnoreFilter(resolvedPath);
+        watchedId = nextId;
+        extensionLanguageMap = null;
+        scheduleUpdate();
+      },
       unsubscribe: async () => {
         // Invalidate this closure before awaiting the native unsubscribe. An
         // active update may finish during that await and must not schedule a
@@ -616,9 +639,9 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
   };
   // A cancelled native registration can still hold its watch lock. Chain the
   // actual attempt while reporting a queued replacement to its caller immediately.
-  const initial = previous ? previous.done.then(attempt) : attempt();
+  const initial = (previous?.done ?? Promise.resolve()).then(attempt);
   const first = previous ? Promise.resolve(false) : initial.catch((error: unknown) => {
-    if (error instanceof ReclamationBarrierError) return false;
+    if (shouldRetryRepairWatch(error)) return false;
     throw error;
   });
   const finishRegistration = async () => {
@@ -627,7 +650,7 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
       if (previous) catchUp(started);
       return;
     } catch (error) {
-      if (!(error instanceof ReclamationBarrierError)) {
+      if (!shouldRetryRepairWatch(error)) {
         if (previous) throw error; // A queued caller has already returned.
         return; // The immediate caller receives its initial error.
       }
@@ -639,7 +662,7 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
         catchUp(await attempt());
         return;
       } catch (error) {
-        if (!(error instanceof ReclamationBarrierError)) throw error;
+        if (!shouldRetryRepairWatch(error)) throw error;
       }
     }
   };

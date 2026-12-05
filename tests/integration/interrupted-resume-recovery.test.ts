@@ -26,6 +26,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("node:timers/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:timers/promises")>();
+  return { ...actual, setTimeout: vi.fn(actual.setTimeout) };
+});
+
 const DIMENSIONS = 3;
 
 vi.mock("../../src/services/embedding-provider.js", () => ({
@@ -52,7 +57,7 @@ const { collectionName, contextCollectionName, graphCollectionName, projectIdFro
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
 const { getLastCompleted, hashContent, indexProject, isIndexingInProgress, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
-const { isWatching, startWatchingAutomatically, stopWatching, withRepairWatcher } = await import("../../src/services/watcher.js");
+const { getWatchedProjects, isWatching, startWatchingAutomatically, stopWatching, withRepairWatcher } = await import("../../src/services/watcher.js");
 const { handleIndexTool } = await import("../../src/tools/index-tools.js");
 const { gitRefreshTarget, readGitState } = await import("../../src/services/git-state.js");
 const { git } = await import("../helpers/git.js");
@@ -1200,16 +1205,25 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       }
       await fsp.writeFile(path.join(project, "file.txt"), "now in the second identity");
       if (state === "removed") {
-        await vi.waitFor(() => expect(isWatching(project)).toBe(false), { timeout: 12_000, interval: 200 });
+        expect(await startWatchingAutomatically(project, undefined, second)).toBe(false);
+        expect(getWatchedProjects(first)).toContain(project);
+        expect(getWatchedProjects(second)).not.toContain(project);
         expect(await getCollectionInfo(collectionName(second))).toBeNull();
+        expect((await loadProjectHashes(collectionName(first)))?.get("file.txt")).toBe(hashContent("original"));
+        process.env.SOCRATICODE_PROJECT_ID = first;
+        await fsp.writeFile(path.join(project, "file.txt"), "back on the original index");
+        await vi.waitFor(async () => {
+          expect((await loadProjectHashes(collectionName(first)))?.get("file.txt")).toBe(hashContent("back on the original index"));
+        }, { timeout: 12_000, interval: 150 });
+        process.env.SOCRATICODE_PROJECT_ID = second;
       } else {
         await vi.waitFor(async () => {
           expect((await loadProjectHashes(collectionName(second)))?.get("file.txt")).toBe(hashContent("now in the second identity"));
         }, { timeout: 12_000, interval: 200 });
         expect(isWatching(project)).toBe(true);
-        await stopWatching(project);
+        expect((await loadProjectHashes(collectionName(first)))?.get("file.txt")).toBe(hashContent("original"));
       }
-      expect((await loadProjectHashes(collectionName(first)))?.get("file.txt")).toBe(hashContent("original"));
+      await stopWatching(project);
 
       // A late error for the first identity cannot attach a watcher to the second index.
       await indexProject(project);
@@ -1320,8 +1334,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const removing = acquireReclamationBarrier(id, async () => { entered = true; await gate; return true; });
     try {
       await vi.waitFor(() => expect(entered).toBe(true));
+      const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
+      const before = retryTimer.mock.calls.length;
       const pending = new PendingIndexRepairsError(["file.txt pending"], id);
       await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+      expect(retryTimer.mock.calls.length).toBe(before + 1);
+      const timer = retryTimer.mock.results[before].value;
+      const signal = retryTimer.mock.calls[before][2]?.signal;
       await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
       const oldIdentity = new PendingIndexRepairsError(["older checkout"], `${id}-previous`);
       await expect(withRepairWatcher(project, Promise.reject(oldIdentity))).rejects.toBe(oldIdentity);
@@ -1337,7 +1356,9 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
           expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("changed while removal held the lock"));
         }, { timeout: 15_000, interval: 200 });
       } else {
-        await new Promise(resolve => setTimeout(resolve, 3_000));
+        expect(signal?.aborted).toBe(true);
+        await expect(timer).rejects.toMatchObject({ name: "AbortError" });
+        expect(retryTimer.mock.calls.length).toBe(before + 1);
         expect(isWatching(project)).toBe(false);
         expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("original"));
       }
@@ -1384,6 +1405,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         operations.push(request());
       }
       await vi.waitFor(() => expect(entered).toBe(true), { timeout: 8_000 });
+      const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
+      const beforeStop = retryTimer.mock.calls.length;
       const stop = stage === "deferred" ? stopAllWatchers : () => stopWatching(project);
       let stopped = false;
       const stopping = stop().then(() => { stopped = true; });
@@ -1398,11 +1421,19 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await stopping;
       endRefusal();
       expect(await removing).toBeNull();
-      await new Promise(resolve => setTimeout(resolve, 3_000));
+      expect(retryTimer.mock.calls.length).toBe(beforeStop);
+      expect(await (await import("../../src/services/lock.js")).isProjectIdentityLocked(id, "watch")).toBe(false);
       expect(isWatching(project)).toBe(false);
       // A fresh request after stop has completed can register normally.
-      await request();
-      expect(isWatching(project)).toBe(true);
+      const native = (await import("@parcel/watcher")).default;
+      const fresh = vi.spyOn(native, "subscribe");
+      try {
+        await request();
+        expect(fresh).toHaveBeenCalledOnce();
+        expect(isWatching(project)).toBe(true);
+      } finally {
+        fresh.mockRestore();
+      }
     } finally {
       releaseLookup();
       endRefusal();
@@ -1482,6 +1513,33 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       }
       if (previousId === undefined) delete process.env.SOCRATICODE_PROJECT_ID;
       else process.env.SOCRATICODE_PROJECT_ID = previousId;
+    }
+  });
+
+  it.each(["graph", "context"])("retains a live watcher when a busy %s lock refuses explicit removal", async operation => {
+    const project = path.join(await fsp.realpath(root), "active-refused-removal");
+    await writeFiles(project, { "file.txt": "before refusal" });
+    await indexProject(project);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const id = projectIdFromPath(project);
+    const locks = await import("../../src/services/lock.js");
+    try {
+      expect(await startWatchingAutomatically(project)).toBe(true);
+      expect(await locks.acquireIdentityLock(id, operation)).toBe(true);
+      try {
+        expect(await handleIndexTool("codebase_remove", { projectPath: project })).toContain("Cannot remove index");
+        expect(isWatching(project)).toBe(true);
+      } finally {
+        await locks.releaseIdentityLock(id, operation);
+      }
+      await fsp.writeFile(path.join(project, "file.txt"), "after refusal");
+      await vi.waitFor(async () => {
+        expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("after refusal"));
+      }, { timeout: 12_000, interval: 150 });
+    } finally {
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      await cleanupTestCollections(project);
     }
   });
 
