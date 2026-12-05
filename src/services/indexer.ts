@@ -1019,7 +1019,7 @@ function chunkByLines(
 
 /** All other index work finished; a later file change can retry these paths. */
 export class PendingIndexRepairsError extends Error {
-  constructor(errors: readonly string[]) {
+  constructor(errors: readonly string[], readonly projectId: string) {
     super(`Unable to repair indexed chunks:\n${errors.join("\n")}`);
     this.name = "PendingIndexRepairsError";
   }
@@ -1750,7 +1750,7 @@ async function indexProjectLocked(
   await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors);
+  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors, projectId);
   onProgress?.(`Indexing complete: ${filesIndexed} files, ${chunksCreated} chunks`);
   recordCompletion(resolvedPath, progress, {
     type: "full-index",
@@ -2331,7 +2331,7 @@ export async function updateProjectIndex(
   await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors);
+  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors, projectId);
   onProgress?.(`Update complete: ${added} added, ${updated} updated, ${removed} removed`);
 
   recordCompletion(resolvedPath, progress, {
@@ -2369,8 +2369,7 @@ export async function removeProjectIndex(
 ): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
   const collection = collectionName(projectId);
-  beforeDelete?.();
-  await deleteCollection(collection);
+  await deleteCollection(collection, beforeDelete);
   beforeDelete?.();
   await deleteProjectMetadata(collection, beforeDelete);
   await removeGraph(resolvedPath, projectId, beforeDelete);

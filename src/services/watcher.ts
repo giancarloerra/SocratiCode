@@ -232,6 +232,7 @@ export async function startWatching(
   projectPath: string,
   onProgress?: (message: string) => void,
   requireExistingIndex = false,
+  repairProjectId?: string,
 ): Promise<boolean> {
   const resolvedPath = path.resolve(projectPath);
 
@@ -249,6 +250,8 @@ export async function startWatching(
   }
 
   const projectId = projectIdFromPath(resolvedPath);
+  if (repairProjectId !== undefined && repairProjectId !== projectId) return false;
+
   try {
     await assertNoReclamationBarrier(projectId);
   } catch (err) {
@@ -305,6 +308,24 @@ export async function startWatching(
 
     let extensionLanguageMap: Map<string, string> | null = null;
 
+    async function updateWatchedProject() {
+      if (repairProjectId === undefined) return updateProjectIndex(resolvedPath, onProgress);
+      const currentId = projectIdFromPath(resolvedPath);
+      if (currentId !== projectId) {
+        // A retry belongs to the index that failed. Transfer only to an existing index
+        // under its own watch lock, so a change cannot recreate a removed collection.
+        await stopWatching(resolvedPath);
+        if (!await startWatchingAutomatically(resolvedPath, onProgress, currentId)) return;
+      }
+      return updateProjectIndex(resolvedPath, onProgress, undefined, {
+        projectId: currentId,
+        allowCreate: false,
+        async assertCurrent() {
+          if (projectIdFromPath(resolvedPath) !== currentId) throw new Error("Project identity changed during the file watcher update.");
+        },
+      });
+    }
+
     const scheduleUpdate = () => {
       if (!watcherActive) return;
       if (updateRunning) {
@@ -330,7 +351,8 @@ export async function startWatching(
             // Invalidate the code graph cache so it will be rebuilt
             invalidateGraphCache(resolvedPath);
 
-            const result = await updateProjectIndex(resolvedPath, onProgress);
+            const result = await updateWatchedProject();
+            if (!result) return;
             onProgress?.(
               `Auto-update: ${result.added} added, ${result.updated} updated, ${result.removed} removed`,
             );
@@ -532,6 +554,7 @@ export async function startWatching(
     const message = err instanceof Error ? err.message : String(err);
     logger.error("Failed to start file watcher", { projectPath: resolvedPath, error: message });
     onProgress?.(`Failed to start watching ${resolvedPath}: ${message}`);
+    if (requireExistingIndex) throw err;
     return false;
   }
 }
@@ -544,9 +567,10 @@ export async function startWatching(
 export async function startWatchingAutomatically(
   projectPath: string,
   onProgress?: (message: string) => void,
+  repairProjectId?: string,
 ): Promise<boolean> {
   if (getWatcherMode() !== "auto") return false;
-  return startWatching(projectPath, onProgress, true);
+  return startWatching(projectPath, onProgress, true, repairProjectId);
 }
 
 /** Keep automatic refresh available when only individual file repairs are pending. */
@@ -556,7 +580,7 @@ export async function withRepairWatcher<T>(projectPath: string, indexing: Promis
   } catch (error) {
     if (error instanceof PendingIndexRepairsError) {
       try {
-        await startWatchingAutomatically(projectPath);
+        await startWatchingAutomatically(projectPath, undefined, error.projectId);
       } catch (watchError) {
         const detail = watchError instanceof Error ? watchError.message : String(watchError);
         throw new AggregateError([error, watchError], `${error.message}\nCould not start the file watcher: ${detail}`);

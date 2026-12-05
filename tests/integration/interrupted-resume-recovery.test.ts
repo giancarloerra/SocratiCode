@@ -1094,7 +1094,44 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it("drains an automatic watcher still registering its native subscription before removal", async () => {
+  it("retains the manifest when Qdrant refuses the code collection drop and a retry finishes removal", async () => {
+    const project = path.join(root, "refused-drop");
+    await writeFiles(project, { "source.txt": "indexed source" });
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await indexProject(project);
+      const failure = Object.assign(new Error("Storage backend not found"), { status: 503 });
+      const drop = vi.spyOn(getClient(), "deleteCollection").mockRejectedValueOnce(failure);
+      try {
+        await expect(handleIndexTool("codebase_remove", { projectPath: project })).rejects.toThrow("Storage backend not found");
+        expect(await getCollectionInfo(collection)).not.toBeNull();
+        expect((await loadProjectHashes(collection))?.has("source.txt")).toBe(true);
+      } finally {
+        drop.mockRestore();
+      }
+      expect(await handleIndexTool("codebase_remove", { projectPath: project })).toContain("Removed index");
+      expect(await getCollectionInfo(collection)).toBeNull();
+      expect(await getProjectMetadata(collection)).toBeNull();
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([deleteProjectMetadata, deleteGraphData, deleteContextMetadata])("distinguishes a refused metadata delete from an absent resource under an exclusive removal lock", async remove => {
+    const failure = Object.assign(new Error("Storage backend not found"), { status: 503 });
+    const missing = Object.assign(new Error("Collection not found"), { status: 404 });
+    const deletion = vi.spyOn(getClient(), "delete").mockRejectedValueOnce(failure).mockRejectedValueOnce(missing).mockRejectedValueOnce(failure);
+    try {
+      await expect(remove("synthetic", () => {})).rejects.toBe(failure);
+      await expect(remove("synthetic", () => {})).resolves.toBeUndefined();
+      await expect(remove("synthetic")).resolves.toBeUndefined();
+      expect(deletion.mock.calls[0][1].wait).toBe(true);
+    } finally {
+      deletion.mockRestore();
+    }
+  });
+
+  it.each(["lookup", "subscribe"] as const)("drains an automatic watcher paused at %s before removal", async stage => {
     const project = path.join(await fsp.realpath(root), "registering");
     await writeFiles(project, { "file.txt": "source" });
     await indexProject(project);
@@ -1104,35 +1141,89 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const { isReclamationBarrierHeld } = await import("../../src/services/reclamation-barrier.js");
     const client = getClient();
     const getInfo = client.getCollection.bind(client);
-    let releaseLookup!: () => void;
-    const gate = new Promise<void>(resolve => { releaseLookup = resolve; });
-    let checking = false;
-    const lookup = vi.spyOn(client, "getCollection").mockImplementation(async (...args) => {
-      if (args[0] === collection && !checking) {
-        checking = true;
-        await gate;
-      }
-      return getInfo(...args);
-    });
+    const native = (await import("@parcel/watcher")).default;
+    const subscribe = native.subscribe.bind(native);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let paused = false;
+    const probe = stage === "lookup"
+      ? vi.spyOn(client, "getCollection").mockImplementation(async (...args) => {
+        if (args[0] === collection && !paused) { paused = true; await gate; }
+        return getInfo(...args);
+      })
+      : vi.spyOn(native, "subscribe").mockImplementation(async (...args) => {
+        if (args[0] === project && !paused) { paused = true; await gate; }
+        return subscribe(...args);
+      });
     const pending: Promise<unknown>[] = [];
     try {
       const start = startWatchingAutomatically(project);
       pending.push(Promise.allSettled([start]));
-      await vi.waitFor(() => expect(checking).toBe(true), { timeout: 10_000 });
+      await vi.waitFor(() => expect(paused).toBe(true), { timeout: 10_000 });
       const remove = handleIndexTool("codebase_remove", { projectPath: project });
       pending.push(Promise.allSettled([remove]));
       await vi.waitFor(() => expect(isReclamationBarrierHeld(projectId)).toBe(true), { timeout: 10_000 });
-      releaseLookup();
-      await start;
+      release();
+      expect(await start).toBe(true);
       expect(await remove).toContain("Removed index");
       expect(await getCollectionInfo(collection)).toBeNull();
       expect(isWatching(project)).toBe(false);
     } finally {
-      releaseLookup();
+      release();
       await Promise.all(pending);
-      lookup.mockRestore();
+      probe.mockRestore();
       await stopWatching(project);
       await cleanupTestCollections(project);
+    }
+  });
+
+  it.each(["removed", "indexed"] as const)("hands a repair watcher to the new identity only if its index exists (%s)", async state => {
+    const project = path.join(await fsp.realpath(root), "repair-identity");
+    await writeFiles(project, { "file.txt": "original" });
+    const first = projectIdFromPath(project);
+    const second = `${first}-second`;
+    const { PendingIndexRepairsError } = await import("../../src/services/indexer.js");
+    const previousId = process.env.SOCRATICODE_PROJECT_ID;
+    process.env.SOCRATICODE_WATCHER = "auto";
+    try {
+      process.env.SOCRATICODE_PROJECT_ID = first;
+      await indexProject(project);
+      const error = new PendingIndexRepairsError(["file.txt remains pending"], first);
+      await expect(withRepairWatcher(project, Promise.reject(error))).rejects.toBe(error);
+      expect(isWatching(project)).toBe(true);
+      process.env.SOCRATICODE_PROJECT_ID = second;
+      await indexProject(project);
+      if (state === "removed") {
+        const secondCheckout = path.join(root, "second-checkout");
+        await writeFiles(secondCheckout, { "file.txt": "same identity" });
+        expect(await handleIndexTool("codebase_remove", { projectPath: secondCheckout })).toContain("Removed index");
+      }
+      await fsp.writeFile(path.join(project, "file.txt"), "now in the second identity");
+      if (state === "removed") {
+        await vi.waitFor(() => expect(isWatching(project)).toBe(false), { timeout: 12_000, interval: 200 });
+        expect(await getCollectionInfo(collectionName(second))).toBeNull();
+      } else {
+        await vi.waitFor(async () => {
+          expect((await loadProjectHashes(collectionName(second)))?.get("file.txt")).toBe(hashContent("now in the second identity"));
+        }, { timeout: 12_000, interval: 200 });
+        expect(isWatching(project)).toBe(true);
+        await stopWatching(project);
+      }
+      expect((await loadProjectHashes(collectionName(first)))?.get("file.txt")).toBe(hashContent("original"));
+
+      // A late error for the first identity cannot attach a watcher to the second index.
+      await indexProject(project);
+      await expect(withRepairWatcher(project, Promise.reject(error))).rejects.toBe(error);
+      expect(isWatching(project)).toBe(false);
+      expect(await startWatchingAutomatically(project)).toBe(true);
+    } finally {
+      await stopWatching(project);
+      for (const id of [first, second]) {
+        process.env.SOCRATICODE_PROJECT_ID = id;
+        await cleanupTestCollections(project);
+      }
+      if (previousId === undefined) delete process.env.SOCRATICODE_PROJECT_ID;
+      else process.env.SOCRATICODE_PROJECT_ID = previousId;
     }
   });
 

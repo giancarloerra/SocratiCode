@@ -406,9 +406,9 @@ export async function handleIndexTool(
       let refusal: string | undefined;
       const stoppedWatchers = new Set<string>();
       let remoteWatcherSignaled = false;
-      function explainRefusal(reason: string): string {
+      function withStoppedWatchers(reason: string, partial = false): string {
         if (!stoppedWatchers.size && !remoteWatcherSignaled) return reason;
-        const lines = [reason, "", "To restore file watching after the refused removal:"];
+        const lines = [reason, "", partial ? "If you intend to keep the index, restore file watching with:" : "To restore file watching after the refused removal:"];
         for (const watched of stoppedWatchers) {
           lines.push(`  codebase_watch ${JSON.stringify({ action: "start", projectPath: watched })}`);
         }
@@ -416,7 +416,6 @@ export async function handleIndexTool(
         return lines.join("\n");
       }
       const barrier = await acquireReclamationBarrier(projectId, async () => {
-        stopGitRefresh(resolved);
         // How long to wait for a SIGTERM'd cross-process to release its lock
         const LOCK_RELEASE_TIMEOUT_MS = 10_000;
         // How long to wait for a same-process batch to drain after cancellation.
@@ -520,18 +519,23 @@ export async function handleIndexTool(
         return true;
       }).catch((error: unknown) => {
         if (!stoppedWatchers.size && !remoteWatcherSignaled) throw error;
-        throw new Error(explainRefusal(error instanceof Error ? error.message : String(error)), { cause: error });
+        throw new Error(withStoppedWatchers(error instanceof Error ? error.message : String(error)), { cause: error });
       });
       if (!barrier) {
-        return explainRefusal(refusal ?? `Cannot remove index for ${projectPath}: another writer or removal holds a required lock. Retry after it stops.`);
+        return withStoppedWatchers(refusal ?? `Cannot remove index for ${projectPath}: another writer or removal holds a required lock. Retry after it stops.`);
       }
       try {
         const assertOwned = () => {
           if (barrier.isCompromised()) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
         };
+        stopGitRefresh(resolved);
         await removeProjectIndex(projectPath, projectId, assertOwned);
         assertOwned();
         return `Removed index for: ${projectPath}`;
+      } catch (error) {
+        const cause = error instanceof Error ? error.message : String(error);
+        const reason = `The index may be partially removed. Retry codebase_remove to finish. ${cause}`;
+        throw new Error(withStoppedWatchers(reason, true), { cause: error });
       } finally {
         await barrier.release();
       }

@@ -34,8 +34,7 @@ import type {
   SymbolRef,
 } from "../types.js";
 import { logger } from "./logger.js";
-import { getClient, isAlreadyExistsError } from "./qdrant.js";
-import { ReclamationBarrierError } from "./reclamation-barrier.js";
+import { getClient, isAlreadyExistsError, isQdrant404 } from "./qdrant.js";
 
 /** True when the error's cause chain holds a closed-socket error from undici or Node. */
 function isClosedSocketError(err: unknown): boolean {
@@ -1347,7 +1346,7 @@ export async function cleanStaleGenerations(
 
 // ── Bulk delete ──────────────────────────────────────────────────────────
 
-/** Delete all symbol-graph data for a project (best-effort). */
+/** Delete symbol-graph collections. Unguarded graph removal remains best effort. */
 export async function deleteSymbolGraphData(projectId: string, beforeDelete?: () => void): Promise<void> {
   const qdrant = storeClient(beforeDelete);
   const names = [
@@ -1362,7 +1361,11 @@ export async function deleteSymbolGraphData(projectId: string, beforeDelete?: ()
         await qdrant.deleteCollection(name);
         collectionsReady.delete(name);
       } catch (err) {
-        if (beforeDelete && err instanceof ReclamationBarrierError) throw err;
+        if (beforeDelete) {
+          if (!isQdrant404(err)) throw err;
+          collectionsReady.delete(name);
+          continue;
+        }
         logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
           name,
           error: err instanceof Error ? err.message : String(err),

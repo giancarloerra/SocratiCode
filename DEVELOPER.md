@@ -479,6 +479,8 @@ Each writer reloads file hashes after it acquires the project’s index lock. Fo
 
 An in-progress checkpoint records `pending-chunk-repair` for each previously tracked file whose stored chunks need replacement. Once the replacement finishes, the checkpoint records the verified file hash. Older writers also recognize the pending entry as changed and can remove its points if the file has disappeared. If a repair file cannot be read or chunked, the updater processes other files and deletions, leaves the repair pending, and reports the error. The next update retries that file. In automatic watcher mode, an index, update or startup recovery that finishes with isolated repair errors starts file watching so a later file change can retry. An active watcher refreshes its ignore rules after a partial update so it can index later edits to newly eligible files. The original error remains visible. If indexing completes and watcher startup then fails, the update reports the watcher error separately. If directory enumeration or extensionless file detection fails, both indexing paths preserve the affected indexed files and report the read error after processing unrelated changes. Confirmed removals and exclusions still take effect. Current writers checkpoint unclaimed paths separately from the legacy file list. For repairs, the writer keeps stored points while preparing embeddings, upserts the replacement, then removes obsolete IDs in bounded pages. An unclaimed path enters the legacy list after successful replacement or when a confirmed deletion has already removed its points and the source returns. Before removing an omitted file, the writer checks again whether it is indexable under the scan’s rules. Independent graph and context updates continue while a file repair is pending.
 
+A watcher started to retry a failed repair uses the identity of the failed index. If the checkout changes identity, it can transfer to an existing index under that index's watch lock. A native subscription error is reported alongside the original repair error. Ordinary file watchers continue to follow branch changes.
+
 A v1.16.2 writer can report a completed run while an unreadable file still carries a pending hash. Current readers report the index as incomplete until the pending file is repaired or its removal is confirmed. An older writer can also drop a missing, unreadable file from its manifest, including a newer writer’s supplemental recovery entry. After access returns, a normal update discovers the file again. A writer that loses its lock stops issuing chunk writes, deletions, retries and metadata checkpoints. An already submitted request can still finish. Git-triggered cleanup checks the captured branch and commit before each deletion and retry.
 
 ---
@@ -1175,11 +1177,14 @@ Behaviour:
   1. Blocks new writers for the project identity on this host and stops its watchers.
   2. Requests cancellation of in-process indexing and waits up to five minutes for it to drain.
   3. Waits for an in-flight graph build, then takes exclusive ownership of all four writer locks.
-     A busy lock or a drain timeout leaves the index in place and reports the reason.
+     A busy lock or a drain timeout leaves the index in place and retains this process's Git refresh registration. The response gives the reason.
      If removal stopped a local watcher or signaled a remote one, the response explains how to restore watching.
      Lock checks, owner lookup and release polling use the identity captured at the start.
   4. Removes the code, graph, context and metadata for that identity and releases the locks.
-     Delayed automatic watcher starts check that the index still exists before subscribing.
+     A refused collection drop preserves its metadata. Other storage failures report that
+     removal may be partial. Retry codebase_remove to finish, or follow the watcher guidance
+     if you intend to keep the index. Delayed automatic watcher starts check that the index
+     still exists before subscribing.
 ```
 
 #### `codebase_watch`

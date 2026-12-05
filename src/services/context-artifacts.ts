@@ -973,8 +973,7 @@ export async function removeAllArtifacts(
   const resolvedProject = path.resolve(projectPath);
   const collection = contextCollectionName(projectId);
 
-  beforeDelete?.();
-  await deleteCollection(collection);
+  await deleteCollection(collection, beforeDelete);
   await deleteContextMetadata(collection, beforeDelete);
 
   logger.info("Removed all context artifacts", { projectPath: resolvedProject });

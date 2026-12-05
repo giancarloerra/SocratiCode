@@ -195,7 +195,7 @@ describe("lock", () => {
       expect(await getLockHolderPid(TEST_PROJECT, "watch", captured)).toBeNull();
       expect(await terminateLockHolder(TEST_PROJECT, "watch", captured)).toEqual({ terminated: false, pid: null });
       expect(vi.mocked(lockfile.check).mock.calls.map(([file]) => file)).toEqual([
-        path.join(LOCK_DIR, captured + "-watch"), path.join(LOCK_DIR, captured + "-watch"),
+        path.join(LOCK_DIR, `${captured}-watch`), path.join(LOCK_DIR, `${captured}-watch`),
       ]);
     });
 

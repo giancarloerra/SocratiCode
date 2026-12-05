@@ -392,6 +392,33 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
   });
 
+  it("keeps Git monitoring registered when a writer lock refuses removal", async () => {
+    const gitRefresh = await import("../../src/services/git-refresh.js");
+    const stop = vi.spyOn(gitRefresh, "stopGitRefresh");
+    try {
+      mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
+        await drain?.();
+        return null;
+      });
+      expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH })).toContain("Cannot remove index");
+      expect(stop).not.toHaveBeenCalled();
+      expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH })).toContain("Removed index");
+      expect(stop).toHaveBeenCalledOnce();
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it("reports a partial removal and the watcher it stopped when deletion fails", async () => {
+    mockIsWatching.mockReturnValueOnce(true);
+    mockRemoveProjectIndex.mockRejectedValueOnce(new Error("metadata storage unavailable"));
+    const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+    await expect(response).rejects.toThrow(/partially removed/i);
+    await expect(response).rejects.toThrow(/metadata storage unavailable/);
+    await expect(response).rejects.toThrow(JSON.stringify({ action: "start", projectPath: TEST_PATH }));
+    expect(mockBarrierRelease).toHaveBeenCalledOnce();
+  });
+
   it("reports a stopped remote watcher after refusal using its original checkout", async () => {
     mockIsProjectIdentityLocked.mockResolvedValueOnce(true).mockResolvedValue(false);
     mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });

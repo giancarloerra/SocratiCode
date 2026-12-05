@@ -42,7 +42,9 @@ vi.mock("../../src/services/ignore.js", async (importOriginal) => ({
 const mockUpdateProjectIndex = vi.fn(async (_path: string, _progress?: unknown) => ({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false }));
 const mockIsIndexingInProgress = vi.fn((_path: string) => false);
 vi.mock("../../src/services/indexer.js", () => ({
-  PendingIndexRepairsError: class extends Error {},
+  PendingIndexRepairsError: class extends Error {
+    constructor(errors: readonly string[], readonly projectId: string) { super(errors.join("\n")); }
+  },
   FILE_SCAN_BATCH: 50,
   updateProjectIndex: (...args: unknown[]) => mockUpdateProjectIndex(...(args as [string, unknown])),
   isIndexingInProgress: (...args: unknown[]) => mockIsIndexingInProgress(...(args as [string])),
@@ -100,6 +102,7 @@ import {
   startWatchingAutomatically,
   stopAllWatchers,
   stopWatching,
+  withRepairWatcher,
 } from "../../src/services/watcher.js";
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -201,6 +204,18 @@ describe("watcher (unit)", () => {
       expect(isWatching(TEST_PROJECT)).toBe(false);
       expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
       expect(progress.some((m) => m.includes("Failed to start watching"))).toBe(true);
+    });
+
+    it("preserves the repair error and reports a native subscription failure", async () => {
+      const watcher = await import("@parcel/watcher");
+      mockGetCollectionInfo.mockResolvedValueOnce({ pointsCount: 1 });
+      vi.mocked(watcher.default.subscribe).mockRejectedValueOnce(new Error("Native watch permission denied"));
+      const repair = new PendingIndexRepairsError(["repair pending"], "test-project-id");
+      await expect(withRepairWatcher(TEST_PROJECT, Promise.reject(repair))).rejects.toThrow(/repair pending[\s\S]*Native watch permission denied/);
+      expect(isWatching(TEST_PROJECT)).toBe(false);
+
+      mockAcquireProjectLock.mockResolvedValueOnce(false);
+      await expect(withRepairWatcher(TEST_PROJECT, Promise.reject(repair))).rejects.toBe(repair);
     });
 
     it("subscribes without Qdrant and retries the effective profile on a later event", async () => {
@@ -1293,7 +1308,7 @@ describe("watcher (unit)", () => {
       try {
         await startWatching(TEST_PROJECT);
         vi.mocked(createIgnoreFilter).mockImplementationOnce(() => { throw new Error("cannot read .gitignore"); });
-        mockUpdateProjectIndex.mockRejectedValueOnce(new PendingIndexRepairsError(["source remains unreadable"]));
+        mockUpdateProjectIndex.mockRejectedValueOnce(new PendingIndexRepairsError(["source remains unreadable"], "test-project-id"));
         mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "file.ts"), type: "update" }]);
         await vi.advanceTimersByTimeAsync(2100);
 
