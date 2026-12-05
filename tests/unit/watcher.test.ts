@@ -42,6 +42,7 @@ vi.mock("../../src/services/ignore.js", async (importOriginal) => ({
 const mockUpdateProjectIndex = vi.fn(async (_path: string, _progress?: unknown) => ({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false }));
 const mockIsIndexingInProgress = vi.fn((_path: string) => false);
 vi.mock("../../src/services/indexer.js", () => ({
+  PendingIndexRepairsError: class extends Error {},
   FILE_SCAN_BATCH: 50,
   updateProjectIndex: (...args: unknown[]) => mockUpdateProjectIndex(...(args as [string, unknown])),
   isIndexingInProgress: (...args: unknown[]) => mockIsIndexingInProgress(...(args as [string])),
@@ -83,10 +84,11 @@ vi.mock("../../src/services/lock.js", () => ({
   isProjectLocked: (...args: unknown[]) => mockIsProjectLocked(...(args as [string, string])),
 }));
 
+// Import after mocks
 import { DETECT_HEAD_BYTES } from "../../src/constants.js";
 import { createIgnoreFilter, shouldIgnore } from "../../src/services/ignore.js";
+import { PendingIndexRepairsError } from "../../src/services/indexer.js";
 import { logger } from "../../src/services/logger.js";
-// Import after mocks
 import {
   clearExternalWatchCache,
   ensureWatcherStarted,
@@ -1269,6 +1271,24 @@ describe("watcher (unit)", () => {
   // ── Graceful degradation ───────────────────────────────────────────────
 
   describe("graceful degradation on update failure", () => {
+    it("reports both the pending repair and an unreadable ignore filter", async () => {
+      vi.useFakeTimers();
+      try {
+        await startWatching(TEST_PROJECT);
+        vi.mocked(createIgnoreFilter).mockImplementationOnce(() => { throw new Error("cannot read .gitignore"); });
+        mockUpdateProjectIndex.mockRejectedValueOnce(new PendingIndexRepairsError(["source remains unreadable"]));
+        mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "file.ts"), type: "update" }]);
+        await vi.advanceTimersByTimeAsync(2100);
+
+        expect(logger.error).toHaveBeenCalledWith("Watch auto-update failed", expect.objectContaining({
+          error: expect.stringMatching(/source remains unreadable[\s\S]*cannot read \.gitignore/),
+        }));
+        expect(isWatching(TEST_PROJECT)).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("logs error but keeps watcher running when update fails", async () => {
       vi.useFakeTimers();
       vi.mocked(shouldIgnore).mockReturnValue(false);

@@ -50,7 +50,7 @@ vi.mock("../../src/services/embeddings.js", async (importOriginal) => {
 
 const { collectionName, contextCollectionName, graphCollectionName, projectIdFromPath } = await import("../../src/config.js");
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
-const { getLastCompleted, hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
+const { getLastCompleted, hashContent, indexProject, isIndexingInProgress, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
 const { isWatching, stopWatching, withRepairWatcher } = await import("../../src/services/watcher.js");
 const { handleIndexTool } = await import("../../src/tools/index-tools.js");
@@ -1027,6 +1027,9 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const project = path.join(await fsp.realpath(root), "watch-repair");
     try {
       const { collection } = await seedMixedFile(project, "recover this source");
+      const marker = path.join("backend", "env", "pyvenv.cfg");
+      const source = path.join("backend", "env", "main.py");
+      await writeFiles(project, { [marker]: "home = /usr", [source]: "value = 1" });
       const originalError = new Error("indexing stopped before the scan");
       process.env.SOCRATICODE_WATCHER = "auto";
       await expect(withRepairWatcher(project, Promise.reject(originalError))).rejects.toBe(originalError);
@@ -1047,6 +1050,18 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
           expect(isWatching(project)).toBe(mode === "auto");
           expect(await loadIndexingStatus(collection)).toBe("in-progress");
         }
+        expect((await loadProjectHashes(collection))?.has(source)).toBe(false);
+        // Removing the environment marker makes an existing source eligible.
+        // Its next edit must also reach the index while the other file is unreadable.
+        await fsp.unlink(path.join(project, marker));
+        const expectIndexedWhilePending = (content: string) => vi.waitFor(async () => {
+          expect((await loadProjectHashes(collection))?.get(source)).toBe(hashContent(content));
+          expect(isIndexingInProgress(project)).toBe(false);
+          expect(getLastCompleted(project)?.error).toContain("repair source unreadable");
+        }, { interval: 250, timeout: 30_000 });
+        await expectIndexedWhilePending("value = 1");
+        await fsp.writeFile(path.join(project, source), "value = 2");
+        await expectIndexedWhilePending("value = 2");
       } finally {
         blocked.mockRestore();
       }

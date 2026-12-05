@@ -268,8 +268,8 @@ export async function startWatching(
   // Replaceable, not built once: the filter's rules are read off the tree —
   // nested .gitignore files, and the markers a Python or conda environment is
   // recognised by — and the tree changes under a watcher. It is rebuilt after
-  // each successful update, so the events that follow are judged by what the
-  // tree holds now; a marker appearing or vanishing is let through to schedule
+  // each successful or partially repaired update so the events that follow
+  // reflect the current rules. A marker appearing or vanishing schedules
   // that update in the first place (see the event filter below).
   let ig = createIgnoreFilter(resolvedPath);
   const ignoreGlobs = buildIgnoreGlobs();
@@ -327,13 +327,22 @@ export async function startWatching(
 
             // Note: code graph rebuild is now handled inside updateProjectIndex itself
           } catch (err) {
-            // Graceful degradation: log but don't crash the watcher
-            const message = err instanceof Error ? err.message : String(err);
+            // A partial repair still applied changes discovered under the current ignore rules.
+            const updateError = err instanceof Error ? err.message : String(err);
+            let message = updateError;
+            if (err instanceof PendingIndexRepairsError) {
+              try {
+                ig = createIgnoreFilter(resolvedPath);
+              } catch (filterError) {
+                const detail = filterError instanceof Error ? filterError.message : String(filterError);
+                message += `\nCould not refresh the file watcher ignore rules: ${detail}`;
+              }
+            }
             logger.error("Watch auto-update failed", { projectPath: resolvedPath, error: message });
             onProgress?.(`Auto-update failed (will retry on next change): ${message}`);
 
             // If Qdrant is unreachable, do not spam retries; back off.
-            if (message.includes("ECONNREFUSED") || message.includes("fetch failed") || message.includes("Request Timeout")) {
+            if (updateError.includes("ECONNREFUSED") || updateError.includes("fetch failed") || updateError.includes("Request Timeout")) {
               logger.warn("Infrastructure appears down, pausing watcher updates for 30s", { projectPath: resolvedPath });
               await new Promise((resolve) => setTimeout(resolve, 30_000));
             }
