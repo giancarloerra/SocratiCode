@@ -98,6 +98,7 @@ vi.mock("../../src/services/watcher.js", () => ({
   withRepairWatcher: <T>(_path: string, indexing: Promise<T>) => indexing,
   isWatching: (...args: unknown[]) => mockIsWatching(...(args as [string])),
   stopWatching: (...args: unknown[]) => mockStopWatching(...(args as [string])),
+  stopWatcherForRemoval: async (watched: string) => { await mockStopWatching(watched); return true; },
   startWatching: (...args: unknown[]) => mockStartWatching(...args),
   startWatchingAutomatically: (...args: unknown[]) => mockStartWatchingAutomatically(...args),
   getWatchedProjects: () => mockGetWatchedProjects(),
@@ -537,7 +538,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     expect(result).toContain("indexing is still running");
     // Index must NOT be deleted — it's still being written to
     expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
-    expect(mockRequestCancellation).toHaveBeenCalledOnce();
+    expect(mockRequestCancellation).toHaveBeenCalledWith(TEST_PATH, "removal");
     vi.useRealTimers();
   });
 

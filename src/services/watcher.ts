@@ -45,8 +45,18 @@ const subscriptions = new Map<string, AsyncSubscription & {
   useProjectId(projectId: string): void;
 }>();
 
-/** Serialize native registrations for one checkout, even when they use different index identities. */
-const attaching = new Map<string, Promise<void>>();
+/** Serialize native listener changes for a checkout, even when they use different index identities. */
+const nativeOperations = new Map<string, Promise<void>>();
+
+function runNativeOperation<T>(resolvedPath: string, run: () => Promise<T>): Promise<T> {
+  const previous = nativeOperations.get(resolvedPath) ?? Promise.resolve();
+  const operation = previous.then(run);
+  const clear = () => { if (nativeOperations.get(resolvedPath) === settled) nativeOperations.delete(resolvedPath); };
+  // Its caller receives any error. Later operations only wait for cleanup.
+  const settled: Promise<void> = operation.then(clear, clear);
+  nativeOperations.set(resolvedPath, settled);
+  return operation;
+}
 
 /** Track a repair from its first registration attempt through any deferred retry. */
 const repairWatchStarts = new Map<string, {
@@ -263,13 +273,7 @@ export async function startWatching(
 ): Promise<boolean> {
   const resolvedPath = path.resolve(projectPath);
   if (watcherStops.has(resolvedPath) || watcherStops.has(allWatchers)) return false;
-  const previous = attaching.get(resolvedPath) ?? Promise.resolve();
-  const attempt = previous.then(() => attachWatcher(resolvedPath, onProgress, requireExistingIndex, repairProjectId, signal));
-  const clear = () => { if (attaching.get(resolvedPath) === done) attaching.delete(resolvedPath); };
-  // The caller receives the attempt's own error. Later registrations wait for its cleanup.
-  const done: Promise<void> = attempt.then(clear, clear);
-  attaching.set(resolvedPath, done);
-  return attempt;
+  return runNativeOperation(resolvedPath, () => attachWatcher(resolvedPath, onProgress, requireExistingIndex, repairProjectId, signal));
 }
 
 async function attachWatcher(
@@ -422,9 +426,8 @@ async function attachWatcher(
 
             const result = await updateWatchedProject();
             if (!result) return;
-            if (result.skipped) {
-              // No files were reconciled. Keep this edit queued for the owner
-              // of this subscription to retry after the competing writer exits.
+            if (result.skipped || result.retryAfterRemoval) {
+              // Finish the interrupted edit if this subscription survives the competing operation.
               updateRequestedWhileRunning = true;
               return;
             }
@@ -633,6 +636,11 @@ async function attachWatcher(
         // active update may finish during that await and must not schedule a
         // deferred reconciliation after the watcher has stopped.
         watcherActive = false;
+        const timer = debounceTimers.get(resolvedPath);
+        if (timer) {
+          clearTimeout(timer);
+          debounceTimers.delete(resolvedPath);
+        }
         await nativeSubscription.unsubscribe();
       },
     };
@@ -641,6 +649,14 @@ async function attachWatcher(
       await subscription.unsubscribe();
       await releaseProjectLock(resolvedPath, "watch", projectId);
       return false;
+    }
+    try {
+      if (repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== projectId) {
+        throw new RetryRepairWatch("Checkout changed while the repair watcher was attaching");
+      }
+    } catch (error) {
+      await subscription.unsubscribe();
+      throw error;
     }
     subscriptions.set(resolvedPath, subscription);
     externalWatchCache.delete(resolvedPath);
@@ -757,36 +773,40 @@ function runWatcherStop(key: string | typeof allWatchers, stop: () => Promise<vo
   return done;
 }
 
-/** Stop watching a project directory and cancel any in-flight repair registration. */
-export function stopWatching(projectPath: string): Promise<void> {
-  const resolvedPath = path.resolve(projectPath);
-  return runWatcherStop(resolvedPath, async () => {
-    const pending = repairWatchStarts.get(resolvedPath);
-    if (pending) {
-      pending.controller.abort();
-      await pending.done;
-    }
-    await attaching.get(resolvedPath);
+/** Stop only the requested index during removal. An explicit stop also cancels every queued repair at the path. */
+async function detachWatcher(resolvedPath: string, removalProjectId?: string): Promise<boolean> {
+  const pending = repairWatchStarts.get(resolvedPath);
+  if (pending && (removalProjectId === undefined || pending.projectId === removalProjectId)) {
+    pending.controller.abort();
+    await pending.done;
+  }
+  return runNativeOperation(resolvedPath, async () => {
     const subscription = subscriptions.get(resolvedPath);
-    if (!subscription) return;
+    if (!subscription || !isWatching(resolvedPath, removalProjectId)) return false;
     await subscription.unsubscribe();
     subscriptions.delete(resolvedPath);
     watcherErrorCounts.delete(resolvedPath);
-
-    const timer = debounceTimers.get(resolvedPath);
-    if (timer) {
-      clearTimeout(timer);
-      debounceTimers.delete(resolvedPath);
-    }
     await releaseProjectLock(resolvedPath, "watch", subscription.projectId);
     logger.info("File watcher stopped", { projectPath: resolvedPath });
+    return true;
   });
+}
+
+/** Remove a live subscription for this index without cancelling pending work for another checkout. */
+export function stopWatcherForRemoval(projectPath: string, projectId: string): Promise<boolean> {
+  return detachWatcher(path.resolve(projectPath), projectId);
+}
+
+/** An explicit stop is path-wide and waits for all attaching or queued work. */
+export function stopWatching(projectPath: string): Promise<void> {
+  const resolvedPath = path.resolve(projectPath);
+  return runWatcherStop(resolvedPath, async () => { await detachWatcher(resolvedPath); });
 }
 
 /** Stop all active watchers and pending repair registrations. */
 export function stopAllWatchers(): Promise<void> {
   return runWatcherStop(allWatchers, async () => {
-    const paths = new Set([...subscriptions.keys(), ...repairWatchStarts.keys(), ...attaching.keys()]);
+    const paths = new Set([...subscriptions.keys(), ...repairWatchStarts.keys(), ...nativeOperations.keys()]);
     const results = await Promise.allSettled([...paths].map(stopWatching));
     const failures = results.filter(result => result.status === "rejected");
     if (failures.length === 1) throw failures[0].reason;

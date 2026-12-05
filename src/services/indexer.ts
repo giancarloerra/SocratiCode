@@ -115,7 +115,8 @@ function recordCompletion(projectPath: string, progress: IndexingProgress, resul
 }
 
 /** Cancellation requests — set to true to stop indexing at the next batch boundary */
-const cancellationRequested = new Map<string, boolean>();
+type CancellationSource = "explicit" | "removal";
+const cancellationRequested = new Map<string, CancellationSource>();
 
 /** Check if a project is currently being indexed (full index or incremental update) */
 export function isIndexingInProgress(projectPath: string): boolean {
@@ -160,10 +161,11 @@ export async function getPersistedIndexingStatus(projectPath: string): Promise<"
 
 /** Request graceful cancellation of an in-flight indexing operation.
  *  The operation will stop after the current batch finishes and checkpoint. */
-export function requestCancellation(projectPath: string): boolean {
+export function requestCancellation(projectPath: string, source: CancellationSource = "explicit"): boolean {
   const resolved = path.resolve(projectPath);
   if (!indexingInProgress.has(resolved)) return false;
-  cancellationRequested.set(resolved, true);
+  // A deliberate stop wins even if an overlapping removal also requests cancellation.
+  if (source === "explicit" || !cancellationRequested.has(resolved)) cancellationRequested.set(resolved, source);
   logger.info("Cancellation requested — will stop after current batch", { projectPath: resolved });
   return true;
 }
@@ -260,7 +262,13 @@ async function persistIndexResult(
 
 /** Check whether cancellation has been requested for a project */
 function isCancellationRequested(resolvedPath: string): boolean {
-  return cancellationRequested.get(resolvedPath) === true;
+  return cancellationRequested.has(resolvedPath);
+}
+
+/** A surviving native watcher retries a removal cancellation, but respects an explicit stop or lost ownership. */
+function cancelledRun(resolvedPath: string, progress: IndexingProgress, ownsLock: () => boolean) {
+  const removal = ownsLock() && indexingInProgress.get(resolvedPath) === progress && cancellationRequested.get(resolvedPath) === "removal";
+  return removal ? { cancelled: true, retryAfterRemoval: true } : { cancelled: true };
 }
 
 async function getProjectHashes(projectId: string, collection: string, resolvedProjectPath?: string): Promise<Map<string, string>> {
@@ -1295,7 +1303,7 @@ async function indexProjectLocked(
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
-): Promise<{ filesIndexed: number; chunksCreated: number; cancelled: boolean }> {
+): Promise<{ filesIndexed: number; chunksCreated: number; cancelled: boolean; retryAfterRemoval?: boolean }> {
   const resolvedPath = path.resolve(projectPath);
   const progress: IndexingProgress = {
     type: "full-index",
@@ -1330,7 +1338,7 @@ async function indexProjectLocked(
   const audit = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData, existingInfo !== null);
   const pathsToRepair = audit.pending;
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
-    return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
+    return { filesIndexed: 0, chunksCreated: 0, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   const storedProfile = existingInfo === null
@@ -1379,7 +1387,7 @@ async function indexProjectLocked(
     resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
-    return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
+    return { filesIndexed: 0, chunksCreated: 0, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   // Persist the profile before the first vector write. A crash between an
@@ -1503,7 +1511,7 @@ async function indexProjectLocked(
         chunksCreated: chunksIndexed,
         error: "Cancelled by user",
       });
-      return { filesIndexed: progress.filesProcessed, chunksCreated: chunksIndexed, cancelled: true };
+      return { filesIndexed: progress.filesProcessed, chunksCreated: chunksIndexed, ...cancelledRun(resolvedPath, progress, ownsLock) };
     }
 
     const fileBatch = chunkedFiles.slice(batchIdx, batchIdx + INDEX_BATCH_SIZE);
@@ -1634,7 +1642,7 @@ async function indexProjectLocked(
       chunksCreated,
       error: "Cancelled by user",
     });
-    return { filesIndexed: progress.filesProcessed, chunksCreated, cancelled: true };
+    return { filesIndexed: progress.filesProcessed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   // Final metadata save
@@ -1661,7 +1669,7 @@ async function indexProjectLocked(
       chunksCreated,
       error: "Cancelled by user",
     });
-    return { filesIndexed: progress.filesProcessed, chunksCreated, cancelled: true };
+    return { filesIndexed: progress.filesProcessed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   // Post-terminal phases are long, asynchronous, and write to collections the
@@ -1689,7 +1697,7 @@ async function indexProjectLocked(
       chunksCreated,
       error: "Cancelled by user",
     });
-    return { filesIndexed, chunksCreated, cancelled: true };
+    return { filesIndexed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
   };
 
   let postIndexCancelled = stopIfCancelled();
@@ -1787,7 +1795,7 @@ export async function updateProjectIndex(
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
   reportSkipped = target !== undefined,
-): Promise<{ added: number; updated: number; removed: number; chunksCreated: number; cancelled: boolean; skipped?: string }> {
+): Promise<{ added: number; updated: number; removed: number; chunksCreated: number; cancelled: boolean; skipped?: string; retryAfterRemoval?: boolean }> {
   ensureDynamicLanguages();
 
   const resolvedPath = path.resolve(projectPath);
@@ -1851,8 +1859,8 @@ export async function updateProjectIndex(
     }
     // Collection truly doesn't exist or is empty — safe to do a full index
     onProgress?.("No existing index found, performing full index...");
-    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
-    return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
+    const { filesIndexed, ...result } = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
+    return { added: filesIndexed, updated: 0, removed: 0, ...result };
   }
 
   if (hashes.size === 0) {
@@ -1864,14 +1872,14 @@ export async function updateProjectIndex(
       collection,
       pointsCount: info.pointsCount,
     });
-    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
-    return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
+    const { filesIndexed, ...result } = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
+    return { added: filesIndexed, updated: 0, removed: 0, ...result };
   }
 
   const audit = await reconcileHashesWithStoredPoints(collection, hashes, true, true);
   const pathsToRepair = audit.pending;
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
-    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
   const storedProfile = await loadProjectEffectiveProfile(collection);
   const effectiveProfile = resolveEffectiveIndexProfile(
@@ -1894,7 +1902,7 @@ export async function updateProjectIndex(
     resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
   );
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
-    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   await saveProjectMetadata(
@@ -2024,7 +2032,7 @@ export async function updateProjectIndex(
           chunksCreated,
           error: "Cancelled by user",
         });
-        return { added, updated, removed, chunksCreated, cancelled: true };
+        return { added, updated, removed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
       }
 
       const fileBatch = changedFiles.slice(batchIdx, batchIdx + INDEX_BATCH_SIZE);
@@ -2152,7 +2160,7 @@ export async function updateProjectIndex(
       chunksCreated,
       error: "Cancelled by user",
     });
-    return { added, updated, removed, chunksCreated, cancelled: true };
+    return { added, updated, removed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   // Persist updated hashes
@@ -2178,7 +2186,7 @@ export async function updateProjectIndex(
       chunksCreated,
       error: "Cancelled by user",
     });
-    return { added, updated, removed, chunksCreated, cancelled: true };
+    return { added, updated, removed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
   }
 
   // Same post-terminal guard as the full index: the graph, symbol-graph and
@@ -2206,7 +2214,7 @@ export async function updateProjectIndex(
       chunksCreated,
       error: "Cancelled by user",
     });
-    return { added, updated, removed, chunksCreated, cancelled: true };
+    return { added, updated, removed, chunksCreated, ...cancelledRun(resolvedPath, progress, ownsLock) };
   };
 
   let postIndexCancelled = stopIfCancelled();

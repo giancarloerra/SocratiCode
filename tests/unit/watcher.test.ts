@@ -389,6 +389,41 @@ describe("watcher (unit)", () => {
       }
     });
 
+    it("defers repair if the checkout changes while the native subscription is attaching", async () => {
+      const native = (await import("@parcel/watcher")).default;
+      let current = "first-id";
+      mockProjectIdFromPath.mockImplementation(() => current);
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
+      const subscribe = vi.mocked(native.subscribe).getMockImplementation();
+      if (!subscribe) throw new Error("Expected the native subscription mock to be configured");
+      let entered!: () => void;
+      let resume!: () => void;
+      const attachingNow = new Promise<void>(r => { entered = r; });
+      const gate = new Promise<void>(r => { resume = r; });
+      vi.mocked(native.subscribe).mockImplementationOnce(async (...args) => {
+        entered();
+        await gate;
+        return subscribe(...args);
+      });
+      const first = startWatchingAutomatically(TEST_PROJECT, undefined, current);
+      try {
+        await attachingNow;
+        current = "second-id";
+        resume();
+        expect(await first).toBe(false);
+        expect(isWatching(TEST_PROJECT)).toBe(false);
+        expect(mockUnsubscribe).toHaveBeenCalledOnce();
+        current = "first-id";
+        await vi.waitFor(() => expect(getWatchedProjects(current)).toContain(RESOLVED_PROJECT), { timeout: 6_000 });
+        expect(native.subscribe).toHaveBeenCalledTimes(2);
+      } finally {
+        resume();
+        await first;
+        await stopWatching(TEST_PROJECT);
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+      }
+    });
+
     it("lets an explicit stop cancel a handoff already running from a native event", async () => {
       let current = "original-id";
       let armed = false;

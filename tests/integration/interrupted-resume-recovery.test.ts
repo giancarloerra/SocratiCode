@@ -1537,6 +1537,89 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it("preserves a queued repair for another identity when removing a live watcher's index", async () => {
+    const project = path.join(await fsp.realpath(root), "independent-repair");
+    await writeFiles(project, { "file.txt": "initial" });
+    const first = projectIdFromPath(project);
+    const second = [first, "second"].join("-");
+    const { PendingIndexRepairsError } = await import("../../src/services/indexer.js");
+    const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    try {
+      await indexProject(project);
+      process.env.SOCRATICODE_PROJECT_ID = second;
+      await indexProject(project);
+      expect(await startWatchingAutomatically(project, undefined, second)).toBe(true);
+      await new Promise(resolve => setImmediate(resolve));
+      const before = retryTimer.mock.calls.length;
+      const error = new PendingIndexRepairsError(["original index has pending work"], first);
+      await expect(withRepairWatcher(project, Promise.reject(error))).rejects.toBe(error);
+      expect(retryTimer.mock.calls.length).toBe(before + 1);
+      expect(await handleIndexTool("codebase_remove", { projectPath: project })).toContain("Removed index");
+      expect(retryTimer.mock.calls[before][2]?.signal?.aborted).toBe(false);
+      expect(await getCollectionInfo(collectionName(second))).toBeNull();
+      delete process.env.SOCRATICODE_PROJECT_ID;
+      await fsp.writeFile(path.join(project, "file.txt"), "back on the retained index");
+      await vi.waitFor(async () => {
+        expect((await loadProjectHashes(collectionName(first)))?.get("file.txt")).toBe(hashContent("back on the retained index"));
+      }, { timeout: 15_000, interval: 100 });
+    } finally {
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      for (const id of [first, second]) {
+        process.env.SOCRATICODE_PROJECT_ID = id;
+        await cleanupTestCollections(project);
+      }
+      delete process.env.SOCRATICODE_PROJECT_ID;
+    }
+  });
+
+  it.each(["removal", "user", "removal then user", "user then removal"] as const)("retains only removal-cancelled watcher updates (%s)", async cause => {
+    const project = path.join(await fsp.realpath(root), "cancelled-watch");
+    await writeFiles(project, { "file.txt": "before cancellation" });
+    await indexProject(project);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const coll = collectionName(projectIdFromPath(project));
+    const db = await import("../../src/services/qdrant.js");
+    const indexer = await import("../../src/services/indexer.js");
+    const originalLookup = db.getCollectionInfo;
+    const update = vi.spyOn(indexer, "updateProjectIndex");
+    let entered!: () => void;
+    let resume!: () => void;
+    const atLookup = new Promise<void>(r => { entered = r; });
+    const gate = new Promise<void>(r => { resume = r; });
+    const probe = vi.spyOn(db, "getCollectionInfo").mockImplementation(async name => {
+      if (name === coll && isIndexingInProgress(project)) { entered(); await gate; }
+      return originalLookup(name);
+    });
+    try {
+      expect(await startWatchingAutomatically(project)).toBe(true);
+      await fsp.writeFile(path.join(project, "file.txt"), "one interrupted edit");
+      await atLookup;
+      if (cause.startsWith("user")) expect(requestCancellation(project)).toBe(true);
+      if (cause.includes("removal")) expect(requestCancellation(project, "removal")).toBe(true);
+      if (cause === "removal then user") expect(requestCancellation(project)).toBe(true);
+      resume();
+      const outcome = await update.mock.results[0].value;
+      expect(outcome.cancelled).toBe(true);
+      expect(Boolean(outcome.retryAfterRemoval)).toBe(cause === "removal");
+      if (cause === "removal") {
+        await vi.waitFor(async () => expect((await loadProjectHashes(coll))?.get("file.txt")).toBe(hashContent("one interrupted edit")), {
+          timeout: 12_000, interval: 100,
+        });
+      } else {
+        expect((await loadProjectHashes(coll))?.get("file.txt")).toBe(hashContent("before cancellation"));
+      }
+    } finally {
+      resume();
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      probe.mockRestore();
+      update.mockRestore();
+      await cleanupTestCollections(project);
+    }
+  });
+
   it("retries an ordinary watcher edit after a removal barrier refuses deletion", async () => {
     const project = path.join(await fsp.realpath(root), "ordinary-refusal");
     await writeFiles(project, { "file.txt": "initial" });

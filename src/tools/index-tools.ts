@@ -21,7 +21,7 @@ import {
 import { acquireReclamationBarrier, ReclamationBarrierError, WRITER_OPERATIONS } from "../services/reclamation-barrier.js";
 import { dropSymbolGraphCache } from "../services/symbol-graph-cache.js";
 import { resetSymbolGraphCollectionCache } from "../services/symbol-graph-store.js";
-import { getWatchedProjects, isWatching, startWatching, startWatchingAutomatically, stopWatching, withRepairWatcher } from "../services/watcher.js";
+import { getWatchedProjects, isWatching, startWatching, startWatchingAutomatically, stopWatcherForRemoval, stopWatching, withRepairWatcher } from "../services/watcher.js";
 
 const DOCKER_NOT_AVAILABLE_MESSAGE = [
   "❌ Docker is not available.",
@@ -451,10 +451,7 @@ export async function handleIndexTool(
           const watchDeadline = Date.now() + LOCK_RELEASE_TIMEOUT_MS;
           while (true) {
             for (const watched of new Set([resolved, ...getWatchedProjects(projectId)])) {
-              if (isWatching(watched, projectId)) {
-                await stopWatching(watched);
-                stoppedWatchers.add(watched);
-              }
+              if (isWatching(watched, projectId) && await stopWatcherForRemoval(watched, projectId)) stoppedWatchers.add(watched);
             }
             if (!holdsProjectLock(resolved, "watch", projectId)) break;
             if (Date.now() >= watchDeadline) {
@@ -483,7 +480,7 @@ export async function handleIndexTool(
         // can never send ourselves a signal).
         const wasIndexingInThisProcess = isIndexingInProgress(resolved);
         if (wasIndexingInThisProcess) {
-          requestCancellation(resolved);
+          requestCancellation(resolved, "removal");
           logger.info("Requested cancellation of in-progress indexing before remove", { projectPath: resolved });
           const drainStart = Date.now();
           while (isIndexingInProgress(resolved) && Date.now() - drainStart < DRAIN_TIMEOUT_MS) {
