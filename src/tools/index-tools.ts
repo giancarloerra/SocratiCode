@@ -403,6 +403,9 @@ export async function handleIndexTool(
     case "codebase_remove": {
       const resolved = path.resolve(projectPath);
       const projectId = projectIdFromPath(resolved);
+      if (args.expectedProjectId !== undefined && args.expectedProjectId !== projectId) {
+        return `Cannot remove index: this checkout resolves to ${projectId}, but the requested retry expects ${args.expectedProjectId}. Restore the original checkout or project ID before retrying.`;
+      }
       let refusal: string | undefined;
       const stoppedWatchers = new Set<string>();
       let remoteWatcherSignaled = false;
@@ -541,7 +544,9 @@ export async function handleIndexTool(
       } catch (error) {
         const cause = error instanceof Error ? error.message : String(error);
         if (!deletionStarted && !stoppedWatchers.size && !remoteWatcherSignaled) throw error;
-        const reason = deletionStarted ? `The index may be partially removed. Retry codebase_remove to finish. ${cause}` : cause;
+        const reason = deletionStarted
+          ? `The index may be partially removed. ${cause}\nRetry the same index with codebase_remove ${JSON.stringify({ projectPath: resolved, expectedProjectId: projectId })}.`
+          : cause;
         throw new Error(withStoppedWatchers(reason, deletionStarted), { cause: error });
       } finally {
         await barrier.release();

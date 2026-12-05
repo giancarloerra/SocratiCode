@@ -85,6 +85,7 @@ server.tool(
   "Remove a project's codebase index entirely from the vector database. Safely stops the file watcher, cancels any in-progress indexing/update (with drain), and waits for any in-flight graph build before deleting.",
   {
     projectPath: z.string().describe("Absolute path to the project directory."),
+    expectedProjectId: z.string().optional().describe("For a retry, refuse removal if this checkout now resolves to a different project ID."),
   },
   async (args) => ({
     content: [{ type: "text", text: await handleIndexTool("codebase_remove", args) }],

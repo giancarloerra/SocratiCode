@@ -1303,6 +1303,53 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each(["resume", "stop", "shutdown"] as const)("handles a pending repair watch after a refused removal (%s)", async action => {
+    const project = path.join(await fsp.realpath(root), "refused-removal-watch");
+    await writeFiles(project, { "file.txt": "original" });
+    await indexProject(project);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const id = projectIdFromPath(project);
+    const lock = await import("../../src/services/lock.js");
+    const { acquireReclamationBarrier } = await import("../../src/services/reclamation-barrier.js");
+    const { PendingIndexRepairsError } = await import("../../src/services/indexer.js");
+    const { stopAllWatchers } = await import("../../src/services/watcher.js");
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    expect(await lock.acquireIdentityLock(id, "graph")).toBe(true);
+    const removing = acquireReclamationBarrier(id, async () => { entered = true; await gate; return true; });
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      const pending = new PendingIndexRepairsError(["file.txt pending"], id);
+      await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+      await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+      expect(isWatching(project)).toBe(false);
+      if (action === "stop") await handleIndexTool("codebase_watch", { projectPath: project, action: "stop" });
+      if (action === "shutdown") await stopAllWatchers();
+      await fsp.writeFile(path.join(project, "file.txt"), "changed while removal held the lock");
+      release();
+      expect(await removing).toBeNull();
+      if (action === "resume") {
+        await vi.waitFor(async () => {
+          expect(isWatching(project)).toBe(true);
+          expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("changed while removal held the lock"));
+        }, { timeout: 15_000, interval: 200 });
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 3_000));
+        expect(isWatching(project)).toBe(false);
+        expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("original"));
+      }
+    } finally {
+      release();
+      const acquired = await removing;
+      await acquired?.release();
+      await lock.releaseIdentityLock(id, "graph");
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      await cleanupTestCollections(project);
+    }
+  });
+
   it("stops a watcher registered through a second checkout of the removed identity", async () => {
     const first = path.join(await fsp.realpath(root), "first");
     const second = path.join(await fsp.realpath(root), "second");

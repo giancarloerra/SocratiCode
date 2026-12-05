@@ -369,6 +369,16 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     expect(mockAwaitGraphBuild).not.toHaveBeenCalled();
   });
 
+  it("refuses a retry for an identity other than the current checkout before touching any writer", async () => {
+    const reply = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH, expectedProjectId: "previous-index" });
+    expect(reply).toContain("previous-index");
+    expect(reply).toContain("test-project-id");
+    expect(mockAcquireReclamationBarrier).not.toHaveBeenCalled();
+    expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+    expect(mockStopWatching).not.toHaveBeenCalled();
+    expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH, expectedProjectId: "test-project-id" })).toContain("Removed index");
+  });
+
   it("keeps the index when another writer or removal owns the deletion lock", async () => {
     mockAcquireReclamationBarrier.mockResolvedValueOnce(null);
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
@@ -433,6 +443,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
     await expect(response).rejects.toThrow(/partially removed/i);
     await expect(response).rejects.toThrow(/metadata storage unavailable/);
+    await expect(response).rejects.toThrow(JSON.stringify({ projectPath: TEST_PATH, expectedProjectId: "test-project-id" }));
     await expect(response).rejects.toThrow(JSON.stringify({ action: "start", projectPath: TEST_PATH }));
     expect(mockBarrierRelease).toHaveBeenCalledOnce();
   });
