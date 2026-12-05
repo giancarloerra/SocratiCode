@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 
 import { createHash, type Hash } from "node:crypto";
-import { constants as fsConstants, statSync } from "node:fs";
+import { constants as fsConstants, lstatSync, statSync } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { callbackify } from "node:util";
@@ -1218,38 +1218,54 @@ async function discoverIndexableFiles(
   for (const file of unavailable) kept.push(file);
   async function verifyRemoval(file: string, maxBytes: number) {
     const absolute = path.join(projectPath, file);
-    // The policy for the scan is fixed. Its files and directories can return
-    // independently of the root between enumeration and a deletion request.
-    async function isIndexableNow() {
-      if (!withinDiscoveryScope(file)) return false;
-      // The leading globstar in **/* does not traverse directory symlinks.
-      // Check from the root before inspecting the target or reading its head.
-      let parent = projectPath;
-      for (const part of path.normalize(file).split(path.sep).slice(0, -1)) {
-        parent = path.join(parent, part);
-        if ((await fsp.lstat(parent)).isSymbolicLink()) return false;
-      }
-      const stat = await fsp.stat(absolute);
-      if (!stat.isFile() || stat.size > maxBytes) return false;
-      const name = path.basename(file);
-      if (!isIndexableFile(name, extraExts, extensionLanguageMap)) {
-        if (!detectionEnabled || path.extname(name) !== "" || !await resolveExtensionlessExtensionStrict(absolute)) return false;
-      }
-      return true;
-    }
+    const name = path.basename(file);
+    const indexedByName = isIndexableFile(name, extraExts, extensionLanguageMap);
     await verifyRoot();
-    let indexable = false;
-    try {
-      indexable = await isIndexableNow();
-    } catch (error) {
+    if (!withinDiscoveryScope(file) || (!indexedByName && (!detectionEnabled || path.extname(name) !== ""))) return;
+
+    function deferReadError(error: unknown) {
       const code = (error as NodeJS.ErrnoException | null)?.code;
       if (code !== "ENOENT" && code !== "ENOTDIR") {
         throw new DeferredFileRemoval(`${file}: ${error instanceof Error ? error.message : String(error)}`);
       }
-      // A missing root cannot establish that its child was deleted.
-      root.verifyAfterMissingFile();
     }
-    if (indexable) throw new DeferredFileRemoval(`${file} is indexable again after discovery; a fresh scan is required`);
+    // Make the last filesystem observation without yielding after the root and
+    // Git check. Glob does not descend into symlinks; extensionless detection
+    // also excludes leaf symlinks, while ordinary source files follow them.
+    function eligibleStat() {
+      try {
+        let parent = projectPath;
+        for (const part of path.normalize(file).split(path.sep).slice(0, -1)) {
+          parent = path.join(parent, part);
+          if (lstatSync(parent).isSymbolicLink()) return undefined;
+        }
+        const stat = indexedByName ? statSync(absolute, { bigint: true }) : lstatSync(absolute, { bigint: true });
+        return stat.isFile() && stat.size <= maxBytes ? stat : undefined;
+      } catch (error) {
+        deferReadError(error);
+        root.verifyAfterMissingFile();
+        return undefined;
+      }
+    }
+    const before = eligibleStat();
+    if (!before) return;
+    if (!indexedByName) {
+      let detected: string | null | undefined;
+      try {
+        detected = await resolveExtensionlessExtensionStrict(absolute);
+      } catch (error) {
+        deferReadError(error);
+      }
+      await verifyRoot();
+      const after = eligibleStat();
+      if (!after) return;
+      if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
+          before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || detected === undefined) {
+        throw new DeferredFileRemoval(`${file} changed during its eligibility check; a fresh scan is required`);
+      }
+      if (detected === null) return;
+    }
+    throw new DeferredFileRemoval(`${file} is indexable again after discovery; a fresh scan is required`);
   }
   return { files: kept, unavailable, errors, verifyRoot, verifyRemoval };
 }

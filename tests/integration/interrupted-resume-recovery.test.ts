@@ -1167,6 +1167,45 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it("keeps a Git target's stored file if the checkout changes during the final extensionless probe", async () => {
+    const project = path.join(root, "extensionless-checkout");
+    const file = path.join(project, "run-task");
+    await writeFiles(project, { "run-task": "#!/usr/bin/env bash\necho ready\n" });
+    git(project, "init", "-b", "main");
+    git(project, "add", "run-task");
+    git(project, "commit", "-m", "Add script");
+    git(project, "branch", "other");
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await indexProject(project);
+      expect(await listIndexedFilePaths(collection)).toContain("run-task");
+      await fsp.writeFile(file, "plain text");
+      git(project, "add", "run-task");
+      git(project, "commit", "-m", "Retire script");
+      const target = gitRefreshTarget(project, await readGitState(project), false);
+      const detector = await import("../../src/services/extensionless.js");
+      const detect = detector.resolveExtensionlessExtensionStrict;
+      let switched = false;
+      const probe = vi.spyOn(detector, "resolveExtensionlessExtensionStrict").mockImplementation(async abs => {
+        const result = await detect(abs);
+        if (!switched && abs === file && getIndexingProgress(project)?.phase === "removing deleted files") {
+          switched = true;
+          git(project, "checkout", "other");
+        }
+        return result;
+      });
+      try {
+        await expect(updateProjectIndex(project, undefined, undefined, target)).rejects.toThrow(/Git checkout changed/);
+        expect(switched).toBe(true);
+        expect(await listIndexedFilePaths(collection)).toContain("run-task");
+      } finally {
+        probe.mockRestore();
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it.each([indexProject, updateProjectIndex])("does not submit a completed checkpoint after a stop at write admission through %p", async run => {
     const project = path.join(root, "stop-before-completion");
     await writeFiles(project, { "file.txt": "source" });
