@@ -28,7 +28,7 @@ vi.mock("../../src/services/logger.js", () => ({
 
 const mockIsIndexingInProgress = vi.fn((_path: string) => false);
 const mockRequestCancellation = vi.fn((_path: string) => true);
-const mockRemoveProjectIndex = vi.fn(async (_path: string) => {});
+const mockRemoveProjectIndex = vi.fn(async (_path: string, _identity?: string, beforeDelete?: () => void) => { beforeDelete?.(); });
 const mockGetIndexingProgress = vi.fn((_path: string) => null);
 const mockSetIndexingProgress = vi.fn((..._args: unknown[]) => {});
 const mockIndexProject = vi.fn(async (..._args: unknown[]) => ({ filesIndexed: 0, chunksCreated: 0, cancelled: false }));
@@ -95,6 +95,7 @@ const mockStartWatching = vi.fn(async () => true);
 const mockStartWatchingAutomatically = vi.fn(async () => true);
 
 vi.mock("../../src/services/watcher.js", () => ({
+  withRepairWatcher: <T>(_path: string, indexing: Promise<T>) => indexing,
   isWatching: (...args: unknown[]) => mockIsWatching(...(args as [string])),
   stopWatching: (...args: unknown[]) => mockStopWatching(...(args as [string])),
   startWatching: (...args: unknown[]) => mockStartWatching(...args),
@@ -137,13 +138,13 @@ vi.mock("../../src/services/index-profile.js", async (importOriginal) => ({
 
 const mockIsProjectLocked = vi.fn(async (_path: string, _op: string) => false);
 const mockIsProjectIdentityLocked = vi.fn(async (_identity: string, _op: string) => false);
-const mockTerminateLockHolder = vi.fn(async (_path: string, _op: string) => ({ terminated: false, pid: null as number | null }));
+const mockTerminateLockHolder = vi.fn(async (_path: string, _op: string, _projectId?: string) => ({ terminated: false, pid: null as number | null }));
 
 vi.mock("../../src/services/lock.js", () => ({
   holdsProjectLock: vi.fn(() => false),
   isProjectLocked: (...args: unknown[]) => mockIsProjectLocked(...(args as [string, string])),
   isProjectIdentityLocked: (...args: unknown[]) => mockIsProjectIdentityLocked(...(args as [string, string])),
-  terminateLockHolder: (...args: unknown[]) => mockTerminateLockHolder(...(args as [string, string])),
+  terminateLockHolder: (...args: Parameters<typeof mockTerminateLockHolder>) => mockTerminateLockHolder(...args),
 }));
 
 // ── context-artifacts.js mock ───────────────────────────────────────────
@@ -166,11 +167,16 @@ const mockBarrierRelease = vi.fn(async () => {});
 const mockBarrierCompromised = vi.fn(() => false);
 type FakeBarrier = { isCompromised: () => boolean; release: () => Promise<void> };
 const fakeBarrier = (): FakeBarrier => ({ isCompromised: mockBarrierCompromised, release: mockBarrierRelease });
-const mockAcquireReclamationBarrier = vi.fn(async (_identity: string): Promise<FakeBarrier | null> => fakeBarrier());
+const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: () => Promise<boolean>, awaitGraph?: () => Promise<void>): Promise<FakeBarrier | null> => {
+  await awaitGraph?.();
+  if (drain && !await drain()) return null;
+  return fakeBarrier();
+});
 const mockDropSymbolGraphCache = vi.fn((_identity: string) => {});
 
-vi.mock("../../src/services/reclamation-barrier.js", () => ({
-  acquireReclamationBarrier: (...args: unknown[]) => mockAcquireReclamationBarrier(...(args as [string])),
+vi.mock("../../src/services/reclamation-barrier.js", async importOriginal => ({
+  ...(await importOriginal<typeof import("../../src/services/reclamation-barrier.js")>()),
+  acquireReclamationBarrier: (...args: Parameters<typeof mockAcquireReclamationBarrier>) => mockAcquireReclamationBarrier(...args),
   WRITER_OPERATIONS: ["index", "watch", "graph", "context"],
 }));
 
@@ -313,6 +319,30 @@ describe("manual indexing mode", () => {
     expect(mockStartWatching).not.toHaveBeenCalled();
   });
 
+  it("returns a completed update with a separate watcher failure diagnostic", async () => {
+    mockStartWatchingAutomatically.mockRejectedValueOnce(new Error("watch index lookup unavailable"));
+    const result = await handleIndexTool("codebase_update", { projectPath: TEST_PATH });
+    expect(result).toContain("Updated project index:");
+    expect(result).toContain("watch index lookup unavailable");
+  });
+
+  it("records a successful background index only once if watcher startup fails", async () => {
+    const gitRefresh = await import("../../src/services/git-refresh.js");
+    const { logger } = await import("../../src/services/logger.js");
+    const finish = vi.spyOn(gitRefresh, "finishGitIndex");
+    try {
+      mockStartWatchingAutomatically.mockRejectedValueOnce(new Error("watch index lookup unavailable"));
+      await handleIndexTool("codebase_index", { projectPath: TEST_PATH });
+      await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
+        "File watcher could not start after completed indexing", expect.objectContaining({ error: "watch index lookup unavailable" }),
+      ));
+      expect(finish).toHaveBeenCalledTimes(1);
+      expect(logger.error).not.toHaveBeenCalledWith("Background indexing failed", expect.anything());
+    } finally {
+      finish.mockRestore();
+    }
+  });
+
   it("preserves post-index automatic watcher startup in the default mode", async () => {
     const result = await handleIndexTool("codebase_index", {
       projectPath: TEST_PATH,
@@ -338,6 +368,128 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     expect(mockRemoveProjectIndex).toHaveBeenCalledOnce();
     expect(mockRequestCancellation).not.toHaveBeenCalled();
     expect(mockAwaitGraphBuild).not.toHaveBeenCalled();
+  });
+
+  it("refuses a retry for an identity other than the current checkout before touching any writer", async () => {
+    const reply = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH, expectedProjectId: "previous-index" });
+    expect(reply).toContain("previous-index");
+    expect(reply).toContain("test-project-id");
+    expect(mockAcquireReclamationBarrier).not.toHaveBeenCalled();
+    expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+    expect(mockStopWatching).not.toHaveBeenCalled();
+    expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH, expectedProjectId: "test-project-id" })).toContain("Removed index");
+  });
+
+  it("keeps the index when another writer or removal owns the deletion lock", async () => {
+    mockAcquireReclamationBarrier.mockResolvedValueOnce(null);
+    const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+    expect(result).toContain("Cannot remove index");
+    expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+    expect(mockTerminateLockHolder).not.toHaveBeenCalled();
+    expect(result).not.toContain("codebase_watch");
+  });
+
+  it("explains how to restore a stopped watcher if exclusive deletion is refused", async () => {
+    mockIsWatching.mockReturnValueOnce(true);
+    mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
+      await drain?.();
+      return null;
+    });
+    const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+    expect(result).toContain("Cannot remove index");
+    expect(mockStopWatching).toHaveBeenCalledWith(TEST_PATH);
+    expect(result).toContain("codebase_watch");
+    expect(result).toContain(JSON.stringify({ action: "start", projectPath: TEST_PATH }));
+    expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+  });
+
+  it("keeps Git monitoring registered when a writer lock refuses removal", async () => {
+    const gitRefresh = await import("../../src/services/git-refresh.js");
+    const stop = vi.spyOn(gitRefresh, "stopGitRefresh");
+    try {
+      mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
+        await drain?.();
+        return null;
+      });
+      expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH })).toContain("Cannot remove index");
+      expect(stop).not.toHaveBeenCalled();
+      expect(await handleIndexTool("codebase_remove", { projectPath: TEST_PATH })).toContain("Removed index");
+      expect(stop).toHaveBeenCalledOnce();
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it("keeps Git monitoring when ownership is lost before the first delete", async () => {
+    const gitRefresh = await import("../../src/services/git-refresh.js");
+    const stop = vi.spyOn(gitRefresh, "stopGitRefresh");
+    try {
+      mockBarrierCompromised.mockReturnValueOnce(true);
+      const removal = handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+      await expect(removal).rejects.toThrow("lock was lost");
+      await expect(removal).rejects.not.toThrow("partially removed");
+      expect(stop).not.toHaveBeenCalled();
+      expect(mockBarrierRelease).toHaveBeenCalledOnce();
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it("reports a partial removal and the watcher it stopped when deletion fails", async () => {
+    mockIsWatching.mockReturnValueOnce(true);
+    mockRemoveProjectIndex.mockImplementationOnce(async (_path, _identity, beforeDelete) => {
+      beforeDelete?.();
+      throw new Error("metadata storage unavailable");
+    });
+    const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+    await expect(response).rejects.toThrow(/partially removed/i);
+    await expect(response).rejects.toThrow(/metadata storage unavailable/);
+    await expect(response).rejects.toThrow(JSON.stringify({ projectPath: TEST_PATH, expectedProjectId: "test-project-id" }));
+    await expect(response).rejects.toThrow(JSON.stringify({ action: "start", projectPath: TEST_PATH }));
+    expect(mockBarrierRelease).toHaveBeenCalledOnce();
+  });
+
+  it("reports a stopped remote watcher after refusal using its original checkout", async () => {
+    mockIsProjectIdentityLocked.mockResolvedValueOnce(true).mockResolvedValue(false);
+    mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
+    mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
+      await drain?.();
+      return null;
+    });
+    const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+    expect(result).toContain("Cannot remove index");
+    expect(result).toContain("original checkout");
+    expect(result).toContain("action=start");
+    expect(mockIsProjectIdentityLocked.mock.calls.every(([id]) => id === "test-project-id")).toBe(true);
+    expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+  });
+
+  it.each(["timeout", "inspection error"])("gives conditional restart guidance after signaling when release is unconfirmed: %s", async outcome => {
+    vi.useFakeTimers();
+    try {
+      let checks = 0;
+      mockIsProjectIdentityLocked.mockImplementation(async (_identity, operation) => {
+        if (operation !== "watch") return false;
+        if (++checks > 1 && outcome === "inspection error") throw new Error("lock inspection unavailable");
+        return true;
+      });
+      mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
+      mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
+        await drain?.();
+        return null;
+      });
+      const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH }).then(
+        message => message, (error: Error) => error.message,
+      );
+      await vi.advanceTimersByTimeAsync(11_000);
+      const message = await response;
+      expect(message).toContain(outcome === "timeout" ? "Cannot remove index" : "lock inspection unavailable");
+      expect(message).toContain("If it stopped");
+      expect(message).toContain("original checkout");
+      expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stops the watcher before removing", async () => {
@@ -403,7 +555,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
 
   it("SIGTERMs a cross-process watcher and waits for lock release before removing", async () => {
     // Another process is holding the watch lock; releases it after SIGTERM
-    mockIsProjectLocked
+    mockIsProjectIdentityLocked
       .mockResolvedValueOnce(true)   // initial check: watch lock is held
       .mockResolvedValue(false);     // after SIGTERM: lock released on next poll
     mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
@@ -411,13 +563,13 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
 
     expect(result).toContain("Removed");
-    expect(mockTerminateLockHolder).toHaveBeenCalledWith(expect.any(String), "watch");
+    expect(mockTerminateLockHolder).toHaveBeenCalledWith(expect.any(String), "watch", "test-project-id");
     expect(mockRemoveProjectIndex).toHaveBeenCalledOnce();
   });
 
   it("SIGTERMs a cross-process indexing operation and waits for lock release before removing", async () => {
     // Another process is holding the index lock; releases it after SIGTERM
-    mockIsProjectLocked
+    mockIsProjectIdentityLocked
       .mockResolvedValueOnce(false)  // watch lock check: not held
       .mockResolvedValueOnce(true)   // index lock check: held
       .mockResolvedValue(false);     // after SIGTERM: lock released on next poll
@@ -426,7 +578,7 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
 
     expect(result).toContain("Removed");
-    expect(mockTerminateLockHolder).toHaveBeenCalledWith(expect.any(String), "index");
+    expect(mockTerminateLockHolder).toHaveBeenCalledWith(expect.any(String), "index", "test-project-id");
     expect(mockRemoveProjectIndex).toHaveBeenCalledOnce();
   });
 

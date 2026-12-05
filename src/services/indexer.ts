@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 
+import { createHash, type Hash } from "node:crypto";
+import { constants as fsConstants } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { callbackify } from "node:util";
 import { type Lang, parse } from "@ast-grep/napi";
 import { glob } from "glob";
 import { collectionName, projectIdFromPath } from "../config.js";
@@ -17,7 +20,9 @@ import {
   indexExtensionlessEnabled,
   MAX_AVG_LINE_LENGTH,
   MAX_CHUNK_CHARS,
+  PENDING_CHUNK_REPAIR,
   SPECIAL_FILES,
+  STORED_ONLY_CHUNK_REPAIR,
   SUPPORTED_EXTENSIONS
 } from "../constants.js";
 import type { FileChunk } from "../types.js";
@@ -31,7 +36,7 @@ import { ensureDynamicLanguages, gdscriptParserAvailable, getAstGrepLang, rebuil
 import { ensureArtifactsIndexed, loadConfig, removeAllArtifacts } from "./context-artifacts.js";
 import { analyzeElixirTemplate, ensureElixirTemplateParsers, isElixirTemplateExtension } from "./elixir-templates.js";
 import { generateEmbeddings, prepareDocumentText } from "./embeddings.js";
-import { detectExtensionFromSource, resolveExtensionlessExtension } from "./extensionless.js";
+import { detectExtensionFromSource, resolveExtensionlessExtensionStrict } from "./extensionless.js";
 import type { GitRefreshTarget } from "./git-state.js";
 import { createIgnoreFilter, shouldIgnore } from "./ignore.js";
 import {
@@ -43,7 +48,7 @@ import {
   resolveEffectiveIndexProfile,
   withEffectiveEmbedding,
 } from "./index-profile.js";
-import { acquireProjectLock, holdsProjectLock, releaseProjectLock } from "./lock.js";
+import { acquireProjectLock, releaseProjectLock } from "./lock.js";
 import { logger } from "./logger.js";
 import {
   type CollectionInfo,
@@ -53,10 +58,12 @@ import {
   ensureCollection,
   getCollectionInfo,
   getProjectMetadata,
+  hasFileChunks,
   listIndexedFilePaths,
   loadIndexingStatus,
   loadProjectEffectiveProfile,
   loadProjectHashes,
+  pruneSupersededFileChunks,
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
 } from "./qdrant.js";
@@ -65,7 +72,7 @@ import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
 export const FILE_SCAN_BATCH = 50; // Number of files to scan/chunk in parallel (I/O only, no network)
 
 
-/** State for tracking indexed files per project (loaded from Qdrant on first use) */
+/** A full-index fallback can reuse the hashes loaded under the same project lock. */
 const projectHashes = new Map<string, Map<string, string>>();
 const projectHashesLoaded = new Set<string>();
 
@@ -100,6 +107,12 @@ const indexingInProgress = new Map<string, IndexingProgress>();
 
 /** Track the last completed indexing operation per project */
 const lastCompleted = new Map<string, IndexingCompleted>();
+
+function recordCompletion(projectPath: string, progress: IndexingProgress, result: IndexingCompleted): void {
+  // Only the registered run may publish its result. A completed successor
+  // removes its own entry, so a late predecessor still cannot overwrite it.
+  if (indexingInProgress.get(projectPath) === progress) lastCompleted.set(projectPath, result);
+}
 
 /** Cancellation requests — set to true to stop indexing at the next batch boundary */
 const cancellationRequested = new Map<string, boolean>();
@@ -155,35 +168,28 @@ export function requestCancellation(projectPath: string): boolean {
   return true;
 }
 
-/**
- * Stand down when the index lock is lost mid-run.
- *
- * The lock is keyed by project id and the collection is shared, so losing it
- * means another process may now be indexing what this run is still writing to.
- * Two writers is the state the reconciliation on resume exists to survive; not
- * racing in the first place is better.
- *
- * Cancellation is checked between batches and returns before the terminal
- * `completed` write, so the collection is left `in-progress` and the next run
- * reconciles it. That makes standing down safe even when the compromise was
- * spurious — the cost is one resumable run, against two processes writing to
- * one collection.
- *
- * `requestCancellation` no-ops if the run is not registered yet, which cannot
- * happen here: registration follows the lock acquisition with no `await`
- * between them, and this runs from proper-lockfile's timer, which cannot fire
- * during synchronous execution.
- */
-function cancelBecauseLockWasLost(projectPath: string): void {
-  logger.warn("Index lock lost while indexing — cancelling to avoid racing the new holder", {
-    projectPath,
-  });
-  requestCancellation(projectPath);
+// An acquired successor can overlap a compromised writer that is still
+// unwinding. A stop requested during MCP setup instead belongs to the next
+// run: setup clears its active progress entry before launching the writer.
+function clearPredecessorCancellation(projectPath: string): void {
+  if (indexingInProgress.has(projectPath)) cancellationRequested.delete(projectPath);
+}
+
+/** Keep ownership scoped to this acquisition, even if another local run takes the same lock. */
+function indexLockOwnership(projectPath: string) {
+  let held = true;
+  return {
+    ownsLock: () => held,
+    onCompromised: () => {
+      held = false;
+      logger.warn("Index lock lost while indexing — cancelling to avoid racing the new holder", { projectPath });
+    },
+  };
 }
 
 /**
- * Persist the terminal `completed` status, and undo it only while this process
- * still owns the project lock.
+ * Checkpoint the result after processing the readable files. Failed repairs stay
+ * in progress. Undo a completed transition only while this process owns the lock.
  *
  * The gate before the call cannot close the window on its own:
  * `saveProjectMetadata` is asynchronous and a compromise arrives from
@@ -198,16 +204,18 @@ function cancelBecauseLockWasLost(projectPath: string): void {
  * offers no conditional upsert to distinguish the two after the fact, which is
  * exactly why the decision is made before writing rather than after.
  *
- * Returns whether `completed` stands.
+ * Returns whether indexing can continue with its post-checkpoint work.
  */
-async function persistCompletedUnlessLockLost(
+async function persistIndexResult(
   collection: string,
   resolvedPath: string,
   filesTotal: number,
   filesIndexed: number,
   hashes: Map<string, string>,
   effectiveProfile: EffectiveIndexProfile,
-  projectId: string,
+  ownsLock: () => boolean,
+  pendingRepairs: boolean,
+  layouts: ReadonlyMap<string, string>,
 ): Promise<boolean> {
   await saveProjectMetadata(
     collection,
@@ -215,19 +223,22 @@ async function persistCompletedUnlessLockLost(
     filesTotal,
     filesIndexed,
     hashes,
-    "completed",
+    pendingRepairs ? "in-progress" : "completed",
     effectiveProfile,
+    ownsLock,
+    layouts,
   );
 
-  if (!isCancellationRequested(resolvedPath)) return true;
-
-  if (!holdsProjectLock(resolvedPath, "index", projectId)) {
+  if (!ownsLock()) {
     logger.warn(
       "Cancelled while completing and the lock is no longer held — leaving metadata alone rather than overwriting the new holder",
       { projectPath: resolvedPath, collection },
     );
     return false;
   }
+
+  if (!isCancellationRequested(resolvedPath)) return true;
+  if (pendingRepairs) return false;
 
   logger.warn("Cancelled while the completed status was being written — reverting to in-progress", {
     projectPath: resolvedPath,
@@ -241,6 +252,8 @@ async function persistCompletedUnlessLockLost(
     hashes,
     "in-progress",
     effectiveProfile,
+    ownsLock,
+    layouts,
   );
   return false;
 }
@@ -258,7 +271,7 @@ async function getProjectHashes(projectId: string, collection: string, resolvedP
     // (which could cascade into a destructive clean-start).
     if (!projectHashesLoaded.has(projectId)) {
       projectHashesLoaded.add(projectId);
-      const stored = await loadProjectHashes(collection);
+      const stored = await loadProjectHashes(collection, true);
       if (stored) {
         // Migrate absolute-path keys to relative paths (one-time, transparent).
         // Indexes built before the relative-path fix stored absolute paths as hash keys.
@@ -273,66 +286,98 @@ async function getProjectHashes(projectId: string, collection: string, resolvedP
   return projectHashes.get(projectId) as Map<string, string>;
 }
 
-/**
- * Drop hashes for files that have no chunks left in the collection.
- *
- * An interrupted run can leave the two out of step. The stored hashes are
- * checkpointed as `in-progress`, then chunks for files that disappeared are
- * deleted, and only afterwards is the pruned hash map written back. Stop
- * between those steps — a crash, a cancellation, a host that exits — and the
- * collection keeps hashes for points that are gone.
- *
- * Nothing recovers from that on its own. The next run reads the file, computes
- * the same content hash, matches the stale entry and skips it, so the missing
- * chunks are never rebuilt. `codebase_index` does not help either: it takes the
- * same skip. Until now the only way back was deleting the collection and
- * starting over.
- *
- * Reconciling the hash map against the points that actually exist turns that
- * into a self-healing case: a file whose chunks are absent loses its hash, so
- * the very next run re-indexes it.
- *
- * SCOPE — deliberately limited to a resume from `in-progress`.
- *
- * This costs one paged scroll of the collection, which is cheap next to
- * indexing but not free: a repository of ~60k points is ~60 round trips, and a
- * healthy incremental otherwise finishes in seconds. Running it on every index
- * would also catch chunk loss from causes other than interruption, and that is
- * a defensible choice — but it taxes the common path to guard against the rare
- * one. Interruption is the failure mode with a known mechanism, and it is the
- * one that is marked in the metadata, so it is what this checks. If loss is
- * ever observed after a run that completed cleanly, widening this is the
- * change to make, and the only cost is the scroll.
- */
+interface ChunkAudit {
+  pending: Set<string>;
+  observed: Map<string, string>;
+  layouts: Map<string, string>;
+  needsCheckpoint: boolean;
+}
+
+const EMPTY_CHUNK_LAYOUT = createHash("sha256").digest("hex");
+
+/** Compare the ID stream returned by Qdrant's default ascending-ID scroll. */
 async function reconcileHashesWithStoredPoints(
-  collection: string,
-  hashes: Map<string, string>,
-  projectId: string,
-): Promise<number> {
-  if (hashes.size === 0) return 0;
-
-  const present = await listIndexedFilePaths(collection);
-  // An empty collection is not evidence of loss — a fresh index legitimately has
-  // no points yet, and clearing every hash there would force a full re-embed for
-  // no reason. Only prune when there is something to compare against.
-  if (present.size === 0) return 0;
-
-  let dropped = 0;
-  for (const [relativePath] of hashes) {
-    if (!present.has(relativePath)) {
-      hashes.delete(relativePath);
-      dropped++;
+  collection: string, hashes: Map<string, string>, hasExistingData: boolean, collectionExists: boolean,
+): Promise<ChunkAudit> {
+  const pending = new Set<string>();
+  const observed = new Map<string, string>();
+  const layouts = new Map<string, string>();
+  for (const [file, hash] of hashes) {
+    if (hash === PENDING_CHUNK_REPAIR || hash === STORED_ONLY_CHUNK_REPAIR) pending.add(file);
+  }
+  // Only an expected empty layout proves that a tracked file needs no points.
+  // Older in-progress manifests can retain an ordinary hash after a deletion.
+  const hasManifestOrPoints = hashes.size > 0 || hasExistingData;
+  const interrupted = hasManifestOrPoints && await loadIndexingStatus(collection, layouts) === "in-progress";
+  if (collectionExists && hasManifestOrPoints) {
+    const streams = new Map<string, Hash>();
+    await listIndexedFilePaths(collection, undefined, (file, storedHash, id) => {
+      if (!hashes.has(file) || storedHash !== hashes.get(file)) pending.add(file);
+      let stream = streams.get(file);
+      if (!stream) {
+        stream = createHash("sha256");
+        streams.set(file, stream);
+      }
+      stream.update(String(id)).update("\n");
+    });
+    for (const [file, stream] of streams) observed.set(file, stream.digest("hex"));
+  }
+  for (const [file, hash] of hashes) {
+    const proof = layouts.get(file);
+    const actual = observed.get(file) ?? EMPTY_CHUNK_LAYOUT;
+    if (proof?.startsWith(`${hash}:`) && proof !== `${hash}:${actual}`) pending.add(file);
+    if (!observed.has(file) && (interrupted || !hasExistingData) && proof !== `${hash}:${EMPTY_CHUNK_LAYOUT}`) {
+      pending.add(file);
     }
   }
-  if (dropped > 0) {
-    logger.info("Reconciled hashes against stored points; files with no chunks will be re-indexed", {
-      projectId,
-      collection,
-      filesRestored: dropped,
-      hashesRemaining: hashes.size,
-    });
+  for (const file of pending) {
+    const previous = hashes.get(file);
+    const unclaimed = previous === undefined || (previous === STORED_ONLY_CHUNK_REPAIR && observed.has(file));
+    hashes.set(file, unclaimed ? STORED_ONLY_CHUNK_REPAIR : PENDING_CHUNK_REPAIR);
   }
-  return dropped;
+  return { pending, observed, layouts, needsCheckpoint: false };
+}
+
+function verifiedChunkLayout(audit: ChunkAudit, file: string, hash: string | undefined): boolean {
+  return hash !== undefined && audit.layouts.get(file) === `${hash}:${audit.observed.get(file) ?? EMPTY_CHUNK_LAYOUT}`;
+}
+
+function chunksNeedingIndex(
+  absolutePath: string, relativePath: string, content: string, contentHash: string,
+  hashes: Map<string, string>, audit: ChunkAudit, profile: EffectiveIndexProfile, extensionLanguageMap: Map<string, string>,
+): FileChunk[] | null {
+  const sameContent = hashes.get(relativePath) === contentHash;
+  const observed = audit.observed.get(relativePath) ?? EMPTY_CHUNK_LAYOUT;
+  if (sameContent && verifiedChunkLayout(audit, relativePath, contentHash)) return null;
+
+  const chunks = chunkFileContent(absolutePath, relativePath, content, {
+    maxChunkChars: profile.maxChunkChars, extensionLanguageMap, indexFormatVersion: profile.indexFormatVersion,
+  });
+  const expected = createHash("sha256");
+  for (const id of chunks.map(chunk => chunk.id).sort()) expected.update(id).update("\n");
+  const signature = expected.digest("hex");
+  audit.layouts.set(relativePath, `${contentHash}:${signature}`);
+  if (sameContent) {
+    if (signature === observed) return null;
+    // A legacy file with a matching source hash can still have obsolete IDs.
+    // Publish the newly proven repair before writing its replacement.
+    hashes.set(relativePath, PENDING_CHUNK_REPAIR);
+    audit.pending.add(relativePath);
+    audit.needsCheckpoint = true;
+  }
+  return chunks;
+}
+
+function cancelledBeforeIndexWrites(projectPath: string, progress: IndexingProgress, ownsLock: () => boolean, onProgress?: (message: string) => void): boolean {
+  if (ownsLock() && !isCancellationRequested(projectPath)) return false;
+  const completedAt = Date.now();
+  const message = "Indexing cancelled before writing any chunks or checkpoints.";
+  onProgress?.(message);
+  recordCompletion(projectPath, progress, {
+    type: progress.type, completedAt, durationMs: completedAt - progress.startedAt,
+    filesProcessed: 0, chunksCreated: 0, error: message,
+  });
+  return true;
 }
 
 /**
@@ -972,19 +1017,120 @@ function chunkByLines(
   return chunks;
 }
 
+/** All other index work finished; a later file change can retry these paths. */
+export class PendingIndexRepairsError extends Error {
+  constructor(errors: readonly string[], readonly projectId: string) {
+    super(`Unable to repair indexed chunks:\n${errors.join("\n")}`);
+    this.name = "PendingIndexRepairsError";
+  }
+}
+
+class DeferredFileRemoval extends Error {}
+
+async function removeAbsentFiles(
+  collection: string, hashes: Map<string, string>, pending: Set<string>, current: ReadonlySet<string>,
+  waitForCompletion: boolean, canDelete: () => boolean, verifyRemoval: (file: string) => Promise<void>,
+  repairErrors: string[], deferred: Set<string>,
+): Promise<string[]> {
+  const removed: string[] = [];
+  for (const file of hashes.keys()) {
+    if (current.has(file)) continue;
+    try {
+      if (!await deleteFileChunks(collection, file, waitForCompletion || pending.has(file), canDelete, () => verifyRemoval(file))) break;
+    } catch (error) {
+      if (!(error instanceof DeferredFileRemoval)) throw error;
+      // Keep original legacy ownership while unclaimed points still exist.
+      // Once they are gone, even if the delete response was lost, a normal
+      // pending key lets both generations recover the returned file.
+      const unclaimed = hashes.get(file) === STORED_ONLY_CHUNK_REPAIR;
+      const stillStored = unclaimed && await hasFileChunks(collection, file, canDelete);
+      if (!canDelete()) break;
+      if (!stillStored) {
+        hashes.set(file, PENDING_CHUNK_REPAIR);
+        pending.add(file);
+      }
+      deferred.add(file);
+      repairErrors.push(error.message);
+      continue;
+    }
+    hashes.delete(file);
+    pending.delete(file);
+    removed.push(file);
+  }
+  return removed;
+}
+
+async function finishRepairs(
+  collection: string, batch: { relativePath: string; chunks: FileChunk[] }[], repairs: ReadonlySet<string>,
+  canDelete: () => boolean, verifyRoot: () => Promise<void>,
+): Promise<boolean> {
+  for (const file of batch) {
+    if (!repairs.has(file.relativePath)) continue;
+    const currentIds = new Set(file.chunks.map(chunk => chunk.id));
+    if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifyRoot)) return false;
+  }
+  return true;
+}
+
 /** Get all indexable files in a project directory */
 export async function getIndexableFiles(
   projectPath: string,
   extraExts?: Set<string>,
   extensionLanguageMap: Map<string, string> = EXTENSION_LANGUAGE_MAP,
 ): Promise<string[]> {
-  const ig = createIgnoreFilter(projectPath);
+  return (await discoverIndexableFiles(projectPath, extraExts, extensionLanguageMap, [])).files;
+}
 
+async function discoverIndexableFiles(
+  projectPath: string, extraExts: Set<string> | undefined, extensionLanguageMap: Map<string, string>,
+  indexedPaths: Iterable<string>, target?: GitRefreshTarget,
+) {
+  const rootBefore = await fsp.stat(projectPath, { bigint: true });
+  async function verifyRoot() {
+    await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
+    const current = await fsp.stat(projectPath, { bigint: true });
+    if (!current.isDirectory()) throw new Error(`Cannot enumerate files: ${projectPath} is not a directory`);
+    if (rootBefore.dev !== current.dev || rootBefore.ino !== current.ino) {
+      throw new Error(`Cannot reconcile files: ${projectPath} changed during discovery or indexing`);
+    }
+    await target?.assertCurrent();
+  }
+  const ig = createIgnoreFilter(projectPath);
+  const includeDot = (process.env.INCLUDE_DOT_FILES ?? "false").toLowerCase() === "true";
+  function withinDiscoveryScope(file: string) {
+    const parts = file.split(path.sep).join("/").split("/");
+    // Stored keys need the same canonical, project-relative form emitted by glob.
+    if (path.parse(file).root || parts.some(part => !part || part === "." || part === "..")) return false;
+    return (includeDot || !parts.some(part => part.startsWith("."))) && !shouldIgnore(ig, file);
+  }
+  // Glob treats an unreadable directory as empty. Remember actual read failures
+  // so an omitted stored path cannot be retired on the strength of that walk.
+  const failures = new Map<string, Error>();
+  function rememberFailure(relativePath: string, err: unknown) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (relativePath === "" || (code !== "ENOENT" && code !== "ENOTDIR")) {
+      failures.set(relativePath, err instanceof Error ? err : new Error(String(err)));
+    }
+  }
+  async function observe<T>(file: string, read: () => Promise<T>): Promise<T> {
+    try {
+      return await read();
+    } catch (err) {
+      rememberFailure(path.relative(projectPath, file), err);
+      throw err;
+    }
+  }
+  const readDirectory = (dir: string, options: { withFileTypes: true }) =>
+    observe(dir, () => fsp.readdir(dir, options));
   const allFiles = await glob("**/*", {
     cwd: projectPath,
     nodir: true,
-    dot: (process.env.INCLUDE_DOT_FILES ?? "false").toLowerCase() === "true",
+    dot: includeDot,
     absolute: false,
+    fs: {
+      readdir: callbackify(readDirectory),
+      promises: { readdir: readDirectory, lstat: file => observe(file, () => fsp.lstat(file)) },
+    },
   });
 
   const kept: string[] = [];
@@ -1010,14 +1156,79 @@ export async function getIndexableFiles(
     const batch = extensionlessCandidates.slice(i, i + FILE_SCAN_BATCH);
     const detected = await Promise.all(
       batch.map(async (relativePath) => {
-        const ext = await resolveExtensionlessExtension(path.join(projectPath, relativePath));
-        return ext ? relativePath : null;
+        try {
+          const ext = await resolveExtensionlessExtensionStrict(path.join(projectPath, relativePath));
+          return ext ? relativePath : null;
+        } catch (err) {
+          rememberFailure(path.normalize(relativePath), err);
+          return null;
+        }
       }),
     );
     for (const r of detected) if (r) kept.push(r);
   }
 
-  return kept;
+  // Glob can return an empty or partial walk if the checkout disappears.
+  // Verify the source after discovery, before its absence can authorize removals.
+  await verifyRoot();
+  const rootError = failures.get("");
+  if (rootError) throw rootError;
+  const unavailable = new Set<string>();
+  const errors = new Set<string>();
+  if (failures.size > 0) {
+    const found = new Set(kept);
+    for (const rel of indexedPaths) {
+      const file = path.normalize(rel);
+      if (found.has(rel) || !withinDiscoveryScope(rel)) continue;
+      const name = path.basename(file);
+      if (!isIndexableFile(name, extraExts, extensionLanguageMap) && !(detectionEnabled && path.extname(name) === "")) continue;
+      for (let entry = file; entry !== path.dirname(entry); entry = path.dirname(entry)) {
+        const error = failures.get(entry);
+        if (error) {
+          unavailable.add(rel);
+          errors.add(`${entry}: ${error.message}`);
+          break;
+        }
+      }
+    }
+  }
+  // Keep inaccessible indexed paths in the census. Neither read nor delete
+  // them until a subsequent scan can establish their eligibility.
+  for (const file of unavailable) kept.push(file);
+  async function verifyRemoval(file: string, maxBytes: number) {
+    const absolute = path.join(projectPath, file);
+    // The policy for the scan is fixed. Its files and directories can return
+    // independently of the root between enumeration and a deletion request.
+    async function isIndexableNow() {
+      if (!withinDiscoveryScope(file)) return false;
+      // The leading globstar in **/* does not traverse directory symlinks.
+      // Check from the root before inspecting the target or reading its head.
+      let parent = projectPath;
+      for (const part of path.normalize(file).split(path.sep).slice(0, -1)) {
+        parent = path.join(parent, part);
+        if ((await fsp.lstat(parent)).isSymbolicLink()) return false;
+      }
+      const stat = await fsp.stat(absolute);
+      if (!stat.isFile() || stat.size > maxBytes) return false;
+      const name = path.basename(file);
+      if (!isIndexableFile(name, extraExts, extensionLanguageMap)) {
+        if (!detectionEnabled || path.extname(name) !== "" || !await resolveExtensionlessExtensionStrict(absolute)) return false;
+      }
+      return true;
+    }
+    let indexable = false;
+    try {
+      indexable = await isIndexableNow();
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") {
+        throw new DeferredFileRemoval(`${file}: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    await verifyRoot();
+    if (indexable) throw new DeferredFileRemoval(`${file} is indexable again after discovery; a fresh scan is required`);
+  }
+  return { files: kept, unavailable, errors, verifyRoot, verifyRemoval };
 }
 
 /** Why an index must not start, or null; an uninspectable barrier is a reason too. */
@@ -1053,10 +1264,11 @@ export async function indexProject(
 
   // Cross-process lock, taken non-reentrantly: a lock this process already
   // holds belongs to another run or to reclamation, never to this call.
+  const { ownsLock, onCompromised } = indexLockOwnership(resolvedPath);
   const lockAcquired = await acquireProjectLock(
     resolvedPath,
     "index",
-    () => cancelBecauseLockWasLost(resolvedPath),
+    onCompromised,
     { reentrant: false, projectId },
   );
   if (!lockAcquired) {
@@ -1065,10 +1277,13 @@ export async function indexProject(
     onProgress?.(msg);
     return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
   }
+  clearPredecessorCancellation(resolvedPath);
   try {
-    return await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
+    // Another process can checkpoint this project between lock acquisitions.
+    invalidateProjectHashesForIdentity(projectId);
+    return await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
   } finally {
-    await releaseProjectLock(resolvedPath, "index", projectId);
+    if (ownsLock()) await releaseProjectLock(resolvedPath, "index", projectId);
   }
 }
 
@@ -1076,6 +1291,7 @@ export async function indexProject(
 async function indexProjectLocked(
   projectPath: string,
   projectId: string,
+  ownsLock: () => boolean,
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
@@ -1092,7 +1308,6 @@ async function indexProjectLocked(
 
   try {
   await target?.assertCurrent();
-  if (target) invalidateProjectHashesForIdentity(projectId);
   const collection = collectionName(projectId);
   const hashes = await getProjectHashes(projectId, collection, resolvedPath);
 
@@ -1112,20 +1327,10 @@ async function indexProjectLocked(
   }
   const hasExistingData = existingInfo !== null && existingInfo.pointsCount > 0;
 
-  // Resuming from `in-progress` is the one state where hashes are known to
-  // outlive the chunks they describe, so it is the one state that pays for the
-  // reconciliation scroll. See reconcileHashesWithStoredPoints for why this is
-  // scoped rather than run on every index.
-  if (hasExistingData) {
-    // Strict read on purpose: getProjectMetadata() answers null for any failure,
-    // so using it here would turn a transient metadata error into "not
-    // interrupted", skip the recovery that error should have triggered, and let
-    // the run persist a still-damaged index as completed. A failed read must
-    // abort instead.
-    const persisted = await loadIndexingStatus(collection);
-    if (persisted === "in-progress") {
-      await reconcileHashesWithStoredPoints(collection, hashes, projectId);
-    }
+  const audit = await reconcileHashesWithStoredPoints(collection, hashes, hasExistingData, existingInfo !== null);
+  const pathsToRepair = audit.pending;
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
 
   const storedProfile = existingInfo === null
@@ -1151,16 +1356,14 @@ async function indexProjectLocked(
   await withEffectiveEmbedding(effectiveProfile, () => ensureCollection(collection));
 
   if (hasExistingData) {
-    if (hashes.size > 0) {
-      onProgress?.(`Existing index found (${existingInfo?.pointsCount} chunks, ${hashes.size} file hashes), resuming...`);
+    const verified = hashes.size - pathsToRepair.size;
+    if (verified > 0) {
+      onProgress?.(`Existing index found (${existingInfo?.pointsCount} chunks, ${verified} file hashes), resuming...`);
     } else {
-      // Collection has data but no hashes — likely a crash before metadata was saved,
-      // or hashes were lost. Re-embed everything but keep existing chunks to avoid
-      // destroying a partially completed index.
-      onProgress?.(`Existing index found (${existingInfo?.pointsCount} chunks, no file hashes). Re-indexing all files (existing chunks preserved)...`);
+      onProgress?.(`Existing index found (${existingInfo?.pointsCount} chunks, no verified file hashes). Reconciling files in the existing collection...`);
     }
   } else {
-    // Collection is empty or was just created — fresh start, clear any stale in-memory hashes
+    // The empty collection can be reused for the fresh index.
     if (existingInfo === null) {
       onProgress?.(`Setting up collection ${collection} (new)...`);
       logger.info("Collection did not exist, created fresh", { collection });
@@ -1168,7 +1371,15 @@ async function indexProjectLocked(
       onProgress?.(`Setting up collection ${collection} (empty, reusing)...`);
       logger.info("Collection exists but is empty, reusing", { collection, pointsCount: existingInfo.pointsCount });
     }
-    hashes.clear();
+  }
+
+  // ── Phase 1: Scan and chunk files ──
+  progress.phase = "scanning files";
+  const { files, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
+    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
+  );
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
 
   // Persist the profile before the first vector write. A crash between an
@@ -1177,18 +1388,12 @@ async function indexProjectLocked(
     collection,
     resolvedPath,
     0,
-    hashes.size,
+    hashes.size - pathsToRepair.size,
     hashes,
     "in-progress",
     effectiveProfile,
-  );
-
-  // ── Phase 1: Scan and chunk files ──
-  progress.phase = "scanning files";
-  const files = await getIndexableFiles(
-    resolvedPath,
-    extraExtensions,
-    effectiveExtensionMap,
+    ownsLock,
+    audit.layouts,
   );
   if (files.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1205,12 +1410,14 @@ async function indexProjectLocked(
 
   const chunkedFiles: ChunkedFile[] = [];
   const oversizedFiles = new Set<string>();
+  const repairErrors = [...discoveryErrors];
   let skippedCount = 0;
 
   for (let i = 0; i < files.length; i += FILE_SCAN_BATCH) {
     const batch = files.slice(i, i + FILE_SCAN_BATCH);
     const results = await Promise.all(
       batch.map(async (relativePath): Promise<ChunkedFile | null> => {
+        if (unavailable.has(relativePath)) return null;
         const absolutePath = path.join(resolvedPath, relativePath);
         try {
           const stat = await fsp.stat(absolutePath);
@@ -1222,18 +1429,13 @@ async function indexProjectLocked(
           const content = await fsp.readFile(absolutePath, "utf-8");
           const contentHash = hashContent(content);
 
-          // Skip unchanged files during re-index
-          if (hasExistingData && hashes.get(relativePath) === contentHash) {
-            return null;
-          }
-
-          const chunks = chunkFileContent(absolutePath, relativePath, content, {
-            maxChunkChars: effectiveProfile.maxChunkChars,
-            extensionLanguageMap: effectiveExtensionMap,
-            indexFormatVersion: effectiveProfile.indexFormatVersion,
-          });
+          const chunks = chunksNeedingIndex(absolutePath, relativePath, content, contentHash, hashes, audit, effectiveProfile, effectiveExtensionMap);
+          if (!chunks) return null;
           return { relativePath, absolutePath, contentHash, chunks };
-        } catch {
+        } catch (err) {
+          if (pathsToRepair.has(relativePath) || (hashes.has(relativePath) && !verifiedChunkLayout(audit, relativePath, hashes.get(relativePath)))) {
+            repairErrors.push(`${relativePath}: ${err instanceof Error ? err.message : String(err)}`);
+          }
           return null;
         }
       }),
@@ -1246,15 +1448,21 @@ async function indexProjectLocked(
     progress.filesProcessed = Math.min(i + batch.length, files.length);
   }
 
+  if (audit.needsCheckpoint) {
+    await saveProjectMetadata(collection, resolvedPath, files.length, hashes.size - pathsToRepair.size,
+      hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts);
+  }
   await target?.assertCurrent();
-  if (hasExistingData) {
+  const canDelete = () => ownsLock() && !isCancellationRequested(resolvedPath);
+  if (hasExistingData || pathsToRepair.size > 0) {
     onProgress?.(`${chunkedFiles.length} files changed, ${skippedCount} unchanged/skipped`);
 
     // Delete old chunks for changed files
     progress.phase = "cleaning stale chunks";
     for (const file of chunkedFiles) {
-      if (hashes.has(file.relativePath)) {
-        await deleteFileChunks(collection, file.relativePath, Boolean(target));
+      if (hashes.has(file.relativePath) && !pathsToRepair.has(file.relativePath)) {
+        const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target), canDelete, verifyRoot);
+        if (!deleted) break;
       }
     }
 
@@ -1262,12 +1470,8 @@ async function indexProjectLocked(
     const currentFileSet = new Set(
       files.filter((relativePath) => !oversizedFiles.has(relativePath)),
     );
-    for (const [filePath] of hashes) {
-      if (!currentFileSet.has(filePath)) {
-        await deleteFileChunks(collection, filePath, Boolean(target));
-        hashes.delete(filePath);
-      }
-    }
+    await removeAbsentFiles(collection, hashes, pathsToRepair, currentFileSet, Boolean(target), canDelete,
+      file => verifyRemoval(file, effectiveMaxFileBytes), repairErrors, unavailable);
   }
 
   // ── Phase 2 & 3: Process files in batches (embed → upsert → checkpoint) ──
@@ -1287,11 +1491,11 @@ async function indexProjectLocked(
   for (let batchIdx = 0; batchIdx < chunkedFiles.length; batchIdx += INDEX_BATCH_SIZE) {
     await target?.assertCurrent();
     // ── Cancellation check: stop gracefully between batches ──
-    if (isCancellationRequested(resolvedPath)) {
+    if (!ownsLock() || isCancellationRequested(resolvedPath)) {
       const chunksIndexed = totalChunksCreated;
       onProgress?.(`Indexing cancelled after ${progress.batchesProcessed ?? 0}/${totalBatches} batches (${chunksIndexed} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
       logger.info("Indexing cancelled by user", { projectPath: resolvedPath, batchesCompleted: progress.batchesProcessed ?? 0, totalBatches, chunksIndexed });
-      lastCompleted.set(resolvedPath, {
+      recordCompletion(resolvedPath, progress, {
         type: "full-index",
         completedAt: Date.now(),
         durationMs: Date.now() - progress.startedAt,
@@ -1314,18 +1518,22 @@ async function indexProjectLocked(
     }
 
     if (batchChunkData.length === 0) {
+      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
       for (const file of fileBatch) {
         hashes.set(file.relativePath, file.contentHash);
+        pathsToRepair.delete(file.relativePath);
       }
       progress.phase = `checkpointing (batch ${batchNum}/${totalBatches})`;
       await saveProjectMetadata(
         collection,
         resolvedPath,
         files.length,
-        hashes.size,
+        hashes.size - pathsToRepair.size,
         hashes,
         "in-progress",
         effectiveProfile,
+        ownsLock,
+        audit.layouts,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1367,7 +1575,7 @@ async function indexProjectLocked(
     // Throws if any point failed after the per-point fallback, so hashes below
     // are only advanced for a batch that landed in full.
     await target?.assertCurrent();
-    await upsertPreEmbeddedChunks(collection, batchPoints).catch((err) => {
+    await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock).catch((err) => {
       // Enrich the error with batch context for debugging
       const fileList = fileBatch.map((f) => f.relativePath).join(", ");
       const msg = err instanceof Error ? err.message : String(err);
@@ -1378,9 +1586,12 @@ async function indexProjectLocked(
       );
     });
 
+    if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
+
     // Update hashes for this batch's files
     for (const file of fileBatch) {
       hashes.set(file.relativePath, file.contentHash);
+      pathsToRepair.delete(file.relativePath);
     }
     totalChunksCreated += batchChunkData.length;
 
@@ -1390,24 +1601,20 @@ async function indexProjectLocked(
       collection,
       resolvedPath,
       files.length,
-      hashes.size,
+      hashes.size - pathsToRepair.size,
       hashes,
       "in-progress",
       effectiveProfile,
+      ownsLock,
+      audit.layouts,
     );
     progress.batchesProcessed = batchNum;
     onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
   }
 
-  // filesTotal is everything the walk found; filesIndexed is what the index
-  // actually represents. They differ whenever a file was skipped before
-  // chunking — oversized, or unreadable — so the walked count would overstate
-  // the result. hashes.size is authoritative: oversized paths are excluded from
-  // currentFileSet above and pruned from hashes, and unreadable files never get
-  // an entry. Reaching here means every batch landed in full, since a partial
-  // upsert throws, so no stale entry can inflate it either.
+  // A pending path still owns stored points, but has no verified current hash.
   const filesTotal = files.length;
-  const filesIndexed = hashes.size;
+  const filesIndexed = hashes.size - pathsToRepair.size;
   const chunksCreated = totalChunksCreated;
 
   // The batch loop's check cannot see a cancellation that arrives during the
@@ -1416,10 +1623,10 @@ async function indexProjectLocked(
   // the next run the collection is healthy — suppressing the reconciliation
   // that repairs it. The checkpoints above already persisted `in-progress`, so
   // returning here leaves the collection recoverable.
-  if (isCancellationRequested(resolvedPath)) {
+  if (!ownsLock() || isCancellationRequested(resolvedPath)) {
     onProgress?.(`Indexing cancelled before completion (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
     logger.info("Indexing cancelled before the completed transition", { projectPath: resolvedPath, chunksIndexed: chunksCreated });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1432,19 +1639,21 @@ async function indexProjectLocked(
 
   // Final metadata save
   progress.phase = "saving metadata";
-  await target?.assertCurrent();
-  const completedStands = await persistCompletedUnlessLockLost(
+  await verifyRoot();
+  const canContinue = await persistIndexResult(
     collection,
     resolvedPath,
     filesTotal,
     filesIndexed,
     hashes,
     effectiveProfile,
-    projectId,
+    ownsLock,
+    pathsToRepair.size > 0 || repairErrors.length > 0,
+    audit.layouts,
   );
-  if (!completedStands) {
+  if (!canContinue) {
     onProgress?.(`Indexing cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1466,13 +1675,13 @@ async function indexProjectLocked(
     chunksCreated: number;
     cancelled: boolean;
   } | null => {
-    if (!isCancellationRequested(resolvedPath)) return null;
+    if (ownsLock() && !isCancellationRequested(resolvedPath)) return null;
     onProgress?.(`Indexing cancelled during ${progress.phase} (${chunksCreated} chunks saved). The index itself is written; re-run codebase_index to finish the remaining work.`);
     logger.info("Indexing cancelled during post-index work", {
       projectPath: resolvedPath,
       phase: progress.phase,
     });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1493,6 +1702,8 @@ async function indexProjectLocked(
     // The same extra extensions the index was built with: a graph built under
     // the defaults would drop every leaf node they admit, and the record would
     // then disagree with the next decision about which set was in force.
+    postIndexCancelled = stopIfCancelled();
+    if (postIndexCancelled) return postIndexCancelled;
     const graph = await rebuildGraph(resolvedPath, { extraExtensions, projectId, target });
     onProgress?.(`Code graph built: ${graph.nodes.length} files, ${graph.edges.length} edges`);
   } catch (graphErr) {
@@ -1519,6 +1730,8 @@ async function indexProjectLocked(
       progress.phase = "indexing context artifacts";
       onProgress?.(`Indexing ${artifactConfig.artifacts.length} context artifact${artifactConfig.artifacts.length === 1 ? "" : "s"}...`);
       await target?.assertCurrent();
+      postIndexCancelled = stopIfCancelled();
+      if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
@@ -1534,12 +1747,12 @@ async function indexProjectLocked(
     onProgress?.(`Context artifact indexing failed (non-fatal): ${artifactMsg}`);
   }
 
+  await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-
-  await target?.assertCurrent();
+  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors, projectId);
   onProgress?.(`Indexing complete: ${filesIndexed} files, ${chunksCreated} chunks`);
-  lastCompleted.set(resolvedPath, {
+  recordCompletion(resolvedPath, progress, {
     type: "full-index",
     completedAt: Date.now(),
     durationMs: Date.now() - progress.startedAt,
@@ -1550,7 +1763,7 @@ async function indexProjectLocked(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     progress.error = message;
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "full-index",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1560,8 +1773,10 @@ async function indexProjectLocked(
     });
     throw err;
   } finally {
-    indexingInProgress.delete(resolvedPath);
-    cancellationRequested.delete(resolvedPath);
+    if (indexingInProgress.get(resolvedPath) === progress) {
+      indexingInProgress.delete(resolvedPath);
+      cancellationRequested.delete(resolvedPath);
+    }
   }
 }
 
@@ -1585,10 +1800,11 @@ export async function updateProjectIndex(
 
   // Cross-process lock, taken non-reentrantly; the full-index fallback below
   // runs under this same lock through the private locked path.
+  const { ownsLock, onCompromised } = indexLockOwnership(resolvedPath);
   const lockAcquired = await acquireProjectLock(
     resolvedPath,
     "index",
-    () => cancelBecauseLockWasLost(resolvedPath),
+    onCompromised,
     { reentrant: false, projectId },
   );
   if (!lockAcquired) {
@@ -1598,6 +1814,7 @@ export async function updateProjectIndex(
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
   }
 
+  clearPredecessorCancellation(resolvedPath);
   const progress: IndexingProgress = {
     type: "incremental-update",
     startedAt: Date.now(),
@@ -1609,7 +1826,7 @@ export async function updateProjectIndex(
 
   try {
   await target?.assertCurrent();
-  if (target) invalidateProjectHashesForIdentity(projectId);
+  invalidateProjectHashesForIdentity(projectId);
   const collection = collectionName(projectId);
   const hashes = await getProjectHashes(projectId, collection, resolvedPath);
 
@@ -1633,35 +1850,28 @@ export async function updateProjectIndex(
     }
     // Collection truly doesn't exist or is empty — safe to do a full index
     onProgress?.("No existing index found, performing full index...");
-    const result = await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
+    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
-  }
-
-  // Same reconciliation as indexProject, and needed here for the same reason:
-  // an incremental is what usually runs after an interruption, so this is the
-  // path that would otherwise trust a hash whose chunks are gone and skip the
-  // file forever. Scoped to `in-progress` — see reconcileHashesWithStoredPoints.
-  {
-    // Strict read — see the note at the matching gate in indexProject.
-    const persisted = await loadIndexingStatus(collection);
-    if (persisted === "in-progress") {
-      await reconcileHashesWithStoredPoints(collection, hashes, projectId);
-    }
   }
 
   if (hashes.size === 0) {
     // Collection has data but no hashes — do NOT fall through to a clean full index
     // that might delete the collection. Instead, call indexProject which will detect
     // existing data via getCollectionInfo and use re-index mode (preserving the collection).
-    onProgress?.(`No metadata found for existing index (${info.pointsCount} chunks). Re-indexing all files (existing data preserved)...`);
+    onProgress?.(`No metadata found for existing index (${info.pointsCount} chunks). Reconciling files in the existing collection...`);
     logger.info("updateProjectIndex: falling back to re-index (no hashes, but collection has data)", {
       collection,
       pointsCount: info.pointsCount,
     });
-    const result = await indexProjectLocked(resolvedPath, projectId, onProgress, extraExtensions, target);
+    const result = await indexProjectLocked(resolvedPath, projectId, ownsLock, onProgress, extraExtensions, target);
     return { added: result.filesIndexed, updated: 0, removed: 0, chunksCreated: result.chunksCreated, cancelled: result.cancelled };
   }
 
+  const audit = await reconcileHashesWithStoredPoints(collection, hashes, true, true);
+  const pathsToRepair = audit.pending;
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
+  }
   const storedProfile = await loadProjectEffectiveProfile(collection);
   const effectiveProfile = resolveEffectiveIndexProfile(
     "code",
@@ -1677,22 +1887,25 @@ export async function updateProjectIndex(
   const effectiveDocumentText = documentTextProfile(effectiveProfile);
   await ensureEffectiveEmbeddingReady(effectiveProfile, onProgress);
 
+  // ── Phase 1: Scan files and identify changes ──
+  progress.phase = "scanning for changes";
+  const { files: currentFiles, unavailable, errors: discoveryErrors, verifyRoot, verifyRemoval } = await discoverIndexableFiles(
+    resolvedPath, extraExtensions, effectiveExtensionMap, hashes.keys(), target,
+  );
+  if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, onProgress)) {
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
+  }
+
   await saveProjectMetadata(
     collection,
     resolvedPath,
     0,
-    hashes.size,
+    hashes.size - pathsToRepair.size,
     hashes,
     "in-progress",
     effectiveProfile,
-  );
-
-  // ── Phase 1: Scan files and identify changes ──
-  progress.phase = "scanning for changes";
-  const currentFiles = await getIndexableFiles(
-    resolvedPath,
-    extraExtensions,
-    effectiveExtensionMap,
+    ownsLock,
+    audit.layouts,
   );
   if (currentFiles.some((file) => isElixirTemplateExtension(path.extname(file)))) {
     await ensureElixirTemplateParsers();
@@ -1710,16 +1923,18 @@ export async function updateProjectIndex(
 
   const changedFiles: ChangedFile[] = [];
   const oversizedFiles = new Set<string>();
+  const repairErrors = [...discoveryErrors];
   // Files this run tried to read and could not. The index keeps whatever hash
   // it already held for them, so nothing downstream can tell they went unread —
   // except the code graph's rebuild gate, which would otherwise take that
   // stale hash as proof the file is unchanged while a rebuild would drop it.
-  const unreadableFiles = new Set<string>();
+  const unreadableFiles = new Set(unavailable);
 
   for (let i = 0; i < currentFiles.length; i += FILE_SCAN_BATCH) {
     const batch = currentFiles.slice(i, i + FILE_SCAN_BATCH);
     const results = await Promise.all(
       batch.map(async (relativePath): Promise<ChangedFile | null> => {
+        if (unavailable.has(relativePath)) return null;
         const absolutePath = path.join(resolvedPath, relativePath);
         let read = false;
         try {
@@ -1734,15 +1949,13 @@ export async function updateProjectIndex(
           const contentHash = hashContent(content);
           const existingHash = hashes.get(relativePath);
 
-          if (existingHash === contentHash) return null;
-
-          const chunks = chunkFileContent(absolutePath, relativePath, content, {
-            maxChunkChars: effectiveProfile.maxChunkChars,
-            extensionLanguageMap: effectiveExtensionMap,
-            indexFormatVersion: effectiveProfile.indexFormatVersion,
-          });
-          return { relativePath, absolutePath, contentHash, chunks, isNew: !existingHash };
-        } catch {
+          const chunks = chunksNeedingIndex(absolutePath, relativePath, content, contentHash, hashes, audit, effectiveProfile, effectiveExtensionMap);
+          if (!chunks) return null;
+          return { relativePath, absolutePath, contentHash, chunks, isNew: existingHash === undefined };
+        } catch (err) {
+          if (pathsToRepair.has(relativePath) || (hashes.has(relativePath) && !verifiedChunkLayout(audit, relativePath, hashes.get(relativePath)))) {
+            repairErrors.push(`${relativePath}: ${err instanceof Error ? err.message : String(err)}`);
+          }
           // Only a stat or read that failed counts: a file that was read and
           // then failed to chunk is not unreadable, and marking it so would
           // rebuild the graph on every run for as long as it stayed that way.
@@ -1756,6 +1969,10 @@ export async function updateProjectIndex(
     progress.filesProcessed = Math.min(i + batch.length, currentFiles.length);
   }
 
+  if (audit.needsCheckpoint) {
+    await saveProjectMetadata(collection, resolvedPath, currentFiles.length, hashes.size - pathsToRepair.size,
+      hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts);
+  }
   const unchangedCount = currentFiles.length - changedFiles.length;
   onProgress?.(`${changedFiles.length} files changed, ${unchangedCount} unchanged/skipped`);
   const currentFileSet = new Set(
@@ -1767,13 +1984,15 @@ export async function updateProjectIndex(
   let removed = 0;
   let chunksCreated = 0;
 
+  const canDelete = () => ownsLock() && !isCancellationRequested(resolvedPath);
   if (changedFiles.length > 0) {
     await target?.assertCurrent();
     // Delete old chunks for updated (not new) files
     progress.phase = "cleaning stale chunks";
     for (const file of changedFiles) {
-      if (!file.isNew) {
-        await deleteFileChunks(collection, file.relativePath, Boolean(target));
+      if (!file.isNew && !pathsToRepair.has(file.relativePath)) {
+        const deleted = await deleteFileChunks(collection, file.relativePath, Boolean(target), canDelete, verifyRoot);
+        if (!deleted) break;
       }
     }
 
@@ -1793,10 +2012,10 @@ export async function updateProjectIndex(
     for (let batchIdx = 0; batchIdx < changedFiles.length; batchIdx += INDEX_BATCH_SIZE) {
       await target?.assertCurrent();
       // ── Cancellation check: stop gracefully between batches ──
-      if (isCancellationRequested(resolvedPath)) {
+      if (!ownsLock() || isCancellationRequested(resolvedPath)) {
         onProgress?.(`Update cancelled after ${progress.batchesProcessed ?? 0}/${totalBatches} batches (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
         logger.info("Incremental update cancelled by user", { projectPath: resolvedPath, batchesCompleted: progress.batchesProcessed ?? 0, totalBatches, chunksCreated });
-        lastCompleted.set(resolvedPath, {
+        recordCompletion(resolvedPath, progress, {
           type: "incremental-update",
           completedAt: Date.now(),
           durationMs: Date.now() - progress.startedAt,
@@ -1819,8 +2038,10 @@ export async function updateProjectIndex(
       }
 
       if (batchChunkData.length === 0) {
+        if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
         for (const file of fileBatch) {
           hashes.set(file.relativePath, file.contentHash);
+          pathsToRepair.delete(file.relativePath);
           if (file.isNew) added++;
           else updated++;
         }
@@ -1829,10 +2050,12 @@ export async function updateProjectIndex(
           collection,
           resolvedPath,
           currentFiles.length,
-          hashes.size,
+          hashes.size - pathsToRepair.size,
           hashes,
           "in-progress",
           effectiveProfile,
+          ownsLock,
+          audit.layouts,
         );
         progress.batchesProcessed = batchNum;
         onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -1874,11 +2097,14 @@ export async function updateProjectIndex(
       // Throws if any point failed after the per-point fallback, so hashes below
       // are only advanced for a batch that landed in full.
       await target?.assertCurrent();
-      await upsertPreEmbeddedChunks(collection, batchPoints);
+      await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock);
+
+      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
 
       // Update hashes and counts for this batch's files
       for (const file of fileBatch) {
         hashes.set(file.relativePath, file.contentHash);
+        pathsToRepair.delete(file.relativePath);
         if (file.isNew) added++;
         else updated++;
       }
@@ -1890,10 +2116,12 @@ export async function updateProjectIndex(
         collection,
         resolvedPath,
         currentFiles.length,
-        hashes.size,
+        hashes.size - pathsToRepair.size,
         hashes,
         "in-progress",
         effectiveProfile,
+        ownsLock,
+        audit.layouts,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -1903,25 +2131,19 @@ export async function updateProjectIndex(
   // Check for deleted files
   await target?.assertCurrent();
   progress.phase = "removing deleted files";
-  const removedRelPaths: string[] = [];
-  for (const [filePath] of hashes) {
-    if (!currentFileSet.has(filePath)) {
-      await deleteFileChunks(collection, filePath, Boolean(target));
-      hashes.delete(filePath);
-      removed++;
-      removedRelPaths.push(filePath);
-    }
-  }
+  const removedRelPaths = await removeAbsentFiles(collection, hashes, pathsToRepair, currentFileSet, Boolean(target), canDelete,
+    file => verifyRemoval(file, effectiveMaxFileBytes), repairErrors, unreadableFiles);
+  removed = removedRelPaths.length;
 
   // Same terminal gate as the full index, and it matters more here: the removal
   // loop above deletes chunks, and the batch loop is skipped entirely when
   // nothing changed, so a cancellation can arrive with no later check to read
   // it. Persisting `completed` over a half-removed collection is precisely the
   // state the reconciliation on resume exists to repair.
-  if (isCancellationRequested(resolvedPath)) {
+  if (!ownsLock() || isCancellationRequested(resolvedPath)) {
     onProgress?.(`Update cancelled before completion (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
     logger.info("Incremental update cancelled before the completed transition", { projectPath: resolvedPath, chunksCreated });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1933,19 +2155,21 @@ export async function updateProjectIndex(
   }
 
   // Persist updated hashes
-  await target?.assertCurrent();
-  const completedStands = await persistCompletedUnlessLockLost(
+  await verifyRoot();
+  const canContinue = await persistIndexResult(
     collection,
     resolvedPath,
     currentFiles.length,
-    hashes.size,
+    hashes.size - pathsToRepair.size,
     hashes,
     effectiveProfile,
-    projectId,
+    ownsLock,
+    pathsToRepair.size > 0 || repairErrors.length > 0,
+    audit.layouts,
   );
-  if (!completedStands) {
+  if (!canContinue) {
     onProgress?.(`Update cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -1967,13 +2191,13 @@ export async function updateProjectIndex(
     chunksCreated: number;
     cancelled: boolean;
   } | null => {
-    if (!isCancellationRequested(resolvedPath)) return null;
+    if (ownsLock() && !isCancellationRequested(resolvedPath)) return null;
     onProgress?.(`Update cancelled during ${progress.phase} (${chunksCreated} chunks saved). The index itself is written; re-run codebase_update to finish the remaining work.`);
     logger.info("Incremental update cancelled during post-index work", {
       projectPath: resolvedPath,
       phase: progress.phase,
     });
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -2024,7 +2248,7 @@ export async function updateProjectIndex(
           changed: new Map(changedFiles.map((file) => [file.relativePath, file.contentHash])),
           removed: new Set(removedRelPaths),
           unreadable: unreadableFiles,
-          knownHash: (relativePath) => hashes.get(relativePath),
+          knownHash: (relativePath) => pathsToRepair.has(relativePath) ? undefined : hashes.get(relativePath),
         },
         extraExtensions,
         projectId,
@@ -2056,6 +2280,8 @@ export async function updateProjectIndex(
             ? `Building code dependency graph (${totalChanged} file(s) changed, full rebuild)...`
             : `Building code dependency graph (${decision.reason})...`,
         );
+        postIndexCancelled = stopIfCancelled();
+        if (postIndexCancelled) return postIndexCancelled;
         const graph = await rebuildGraph(resolvedPath, {
           skipSymbolGraph: false,
           extraExtensions,
@@ -2088,6 +2314,8 @@ export async function updateProjectIndex(
     if (artifactConfig?.artifacts?.length) {
       progress.phase = "indexing context artifacts";
       await target?.assertCurrent();
+      postIndexCancelled = stopIfCancelled();
+      if (postIndexCancelled) return postIndexCancelled;
       const result = await ensureArtifactsIndexed(resolvedPath, projectId);
       if (target && result.errors.length > 0) throw new Error(result.errors.map((item) => `${item.name}: ${item.error}`).join("; "));
       if (result.reindexed.length > 0) {
@@ -2100,13 +2328,13 @@ export async function updateProjectIndex(
     logger.warn("Context artifact indexing failed during incremental update (non-fatal)", { projectPath: resolvedPath, error: artifactMsg });
   }
 
+  await target?.assertCurrent();
   postIndexCancelled = stopIfCancelled();
   if (postIndexCancelled) return postIndexCancelled;
-
-  await target?.assertCurrent();
+  if (repairErrors.length > 0) throw new PendingIndexRepairsError(repairErrors, projectId);
   onProgress?.(`Update complete: ${added} added, ${updated} updated, ${removed} removed`);
 
-  lastCompleted.set(resolvedPath, {
+  recordCompletion(resolvedPath, progress, {
     type: "incremental-update",
     completedAt: Date.now(),
     durationMs: Date.now() - progress.startedAt,
@@ -2117,7 +2345,7 @@ export async function updateProjectIndex(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     progress.error = message;
-    lastCompleted.set(resolvedPath, {
+    recordCompletion(resolvedPath, progress, {
       type: "incremental-update",
       completedAt: Date.now(),
       durationMs: Date.now() - progress.startedAt,
@@ -2127,23 +2355,25 @@ export async function updateProjectIndex(
     });
     throw err;
   } finally {
-    indexingInProgress.delete(resolvedPath);
-    cancellationRequested.delete(resolvedPath);
-    await releaseProjectLock(resolvedPath, "index", projectId);
+    if (indexingInProgress.get(resolvedPath) === progress) {
+      indexingInProgress.delete(resolvedPath);
+      cancellationRequested.delete(resolvedPath);
+    }
+    if (ownsLock()) await releaseProjectLock(resolvedPath, "index", projectId);
   }
 }
 
 /** Remove an entire project index */
-export async function removeProjectIndex(projectPath: string): Promise<void> {
+export async function removeProjectIndex(
+  projectPath: string, projectId = projectIdFromPath(path.resolve(projectPath)), beforeDelete?: () => void,
+): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
-  const projectId = projectIdFromPath(resolvedPath);
   const collection = collectionName(projectId);
-  await deleteCollection(collection);
-  await deleteProjectMetadata(collection);
-  // Also remove the code graph
-  await removeGraph(resolvedPath);
-  // Also remove context artifacts (if any)
-  await removeAllArtifacts(resolvedPath);
+  await deleteCollection(collection, beforeDelete);
+  beforeDelete?.();
+  await deleteProjectMetadata(collection, beforeDelete);
+  await removeGraph(resolvedPath, projectId, beforeDelete);
+  await removeAllArtifacts(resolvedPath, projectId, beforeDelete);
   invalidateProjectHashesForIdentity(projectId);
 }
 

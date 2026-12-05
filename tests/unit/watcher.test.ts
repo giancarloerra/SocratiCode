@@ -7,6 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+vi.mock("node:timers/promises", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:timers/promises")>();
+  return { ...actual, setTimeout: vi.fn(actual.setTimeout) };
+});
+
 // ── Mocks ────────────────────────────────────────────────────────────────
 
 // Track subscriptions created by @parcel/watcher mock
@@ -39,9 +44,12 @@ vi.mock("../../src/services/ignore.js", async (importOriginal) => ({
   shouldIgnore: vi.fn(() => false),
 }));
 
-const mockUpdateProjectIndex = vi.fn(async (_path: string, _progress?: unknown) => ({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false }));
+const mockUpdateProjectIndex = vi.fn(async (_path: string, _progress?: unknown, _extensions?: unknown, _target?: unknown) => ({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false }));
 const mockIsIndexingInProgress = vi.fn((_path: string) => false);
 vi.mock("../../src/services/indexer.js", () => ({
+  PendingIndexRepairsError: class extends Error {
+    constructor(errors: readonly string[], readonly projectId: string) { super(errors.join("\n")); }
+  },
   FILE_SCAN_BATCH: 50,
   updateProjectIndex: (...args: unknown[]) => mockUpdateProjectIndex(...(args as [string, unknown])),
   isIndexingInProgress: (...args: unknown[]) => mockIsIndexingInProgress(...(args as [string])),
@@ -60,7 +68,7 @@ vi.mock("../../src/config.js", () => ({
 
 const mockGetCollectionInfo = vi.fn(async (_c: string): Promise<{ pointsCount: number } | null> => null);
 const mockGetProjectMetadata = vi.fn(async (_c: string): Promise<Record<string, unknown> | null> => null);
-const mockLoadProjectEffectiveProfile = vi.fn(async (_c: string) => null);
+const mockLoadProjectEffectiveProfile = vi.fn(async (_c: string): Promise<import("../../src/services/index-profile.js").EffectiveIndexProfile | null> => null);
 vi.mock("../../src/services/qdrant.js", () => ({
   getCollectionInfo: (...args: unknown[]) => mockGetCollectionInfo(...(args as [string])),
   getProjectMetadata: (...args: unknown[]) => mockGetProjectMetadata(...(args as [string])),
@@ -73,6 +81,7 @@ const mockReleaseProjectLock = vi.fn(async (_path: string, _type: string) => {})
 const mockIsProjectLocked = vi.fn(async (_path: string, _type: string) => false);
 vi.mock("../../src/services/lock.js", () => ({
   holdsProjectLock: vi.fn(() => false),
+  watchLockRecordsWatcher: vi.fn(() => true),
   // The reclamation barrier every writer checks reads this; nothing is being reclaimed here.
   isProjectIdentityLocked: vi.fn(async () => false),
   acquireIdentityLock: vi.fn(async () => true),
@@ -83,10 +92,11 @@ vi.mock("../../src/services/lock.js", () => ({
   isProjectLocked: (...args: unknown[]) => mockIsProjectLocked(...(args as [string, string])),
 }));
 
+// Import after mocks
 import { DETECT_HEAD_BYTES } from "../../src/constants.js";
 import { createIgnoreFilter, shouldIgnore } from "../../src/services/ignore.js";
+import { PendingIndexRepairsError } from "../../src/services/indexer.js";
 import { logger } from "../../src/services/logger.js";
-// Import after mocks
 import {
   clearExternalWatchCache,
   ensureWatcherStarted,
@@ -98,6 +108,7 @@ import {
   startWatchingAutomatically,
   stopAllWatchers,
   stopWatching,
+  withRepairWatcher,
 } from "../../src/services/watcher.js";
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -163,7 +174,7 @@ describe("watcher (unit)", () => {
 
     it("acquires a cross-process lock", async () => {
       await startWatching(TEST_PROJECT);
-      expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false });
+      expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false, projectId: "test-project-id" });
     });
 
     it("skips if already watching (idempotent)", async () => {
@@ -197,8 +208,134 @@ describe("watcher (unit)", () => {
 
       expect(result).toBe(false);
       expect(isWatching(TEST_PROJECT)).toBe(false);
-      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch");
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
       expect(progress.some((m) => m.includes("Failed to start watching"))).toBe(true);
+    });
+
+    it("preserves the repair error and reports a native subscription failure", async () => {
+      const watcher = await import("@parcel/watcher");
+      mockGetCollectionInfo.mockResolvedValueOnce({ pointsCount: 1 });
+      vi.mocked(watcher.default.subscribe).mockRejectedValueOnce(new Error("Native watch permission denied"));
+      const repair = new PendingIndexRepairsError(["repair pending"], "test-project-id");
+      await expect(withRepairWatcher(TEST_PROJECT, Promise.reject(repair))).rejects.toThrow(/repair pending[\s\S]*Native watch permission denied/);
+      expect(isWatching(TEST_PROJECT)).toBe(false);
+
+      mockAcquireProjectLock.mockResolvedValueOnce(false);
+      await expect(withRepairWatcher(TEST_PROJECT, Promise.reject(repair))).rejects.toBe(repair);
+    });
+
+    it.each(["released", "removal", "watcher"] as const)("distinguishes a contended %s owner and catches up if registration was delayed", async owner => {
+      const locks = await import("../../src/services/lock.js");
+      const inspect = vi.spyOn(locks, "isProjectIdentityLocked").mockImplementation(async (_id, op) => op === "watch" && owner !== "released");
+      vi.mocked(locks.watchLockRecordsWatcher).mockReturnValue(owner === "watcher");
+      const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
+      const before = retryTimer.mock.calls.length;
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
+      mockAcquireProjectLock.mockResolvedValueOnce(false);
+      try {
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, "test-project-id")).toBe(false);
+        if (owner === "watcher") {
+          expect(retryTimer.mock.calls.length).toBe(before);
+          expect(isWatching(TEST_PROJECT)).toBe(false);
+        } else {
+          expect(retryTimer.mock.calls.length).toBe(before + 1);
+          await vi.waitFor(() => expect(mockUpdateProjectIndex).toHaveBeenCalledOnce(), { timeout: 7_000 });
+          expect(isWatching(TEST_PROJECT)).toBe(true);
+        }
+      } finally {
+        inspect.mockRestore();
+        vi.mocked(locks.watchLockRecordsWatcher).mockReturnValue(true);
+      }
+    });
+
+    it.each(["ordinary", "repair"])("rebinds a live %s watcher for a repair with destination-only extensions", async origin => {
+      vi.useFakeTimers();
+      const native = (await import("@parcel/watcher")).default;
+      const { resolveEffectiveIndexProfile } = await import("../../src/services/index-profile.js");
+      const base = resolveEffectiveIndexProfile("code", null, false);
+      let current = "original-id";
+      mockProjectIdFromPath.mockImplementation(() => current);
+      mockCollectionName.mockImplementation(id => `codebase_${id}`);
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
+      mockLoadProjectEffectiveProfile.mockImplementation(async name => ({
+        ...base, extensionLanguageMap: name === "codebase_destination-id" ? { ".destinationonly": ".ts" } : {},
+      }));
+      try {
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, origin === "repair" ? current : undefined)).toBe(true);
+        await mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "ignored.destinationonly"), type: "update" }]);
+        expect(mockUpdateProjectIndex).not.toHaveBeenCalled();
+        current = "destination-id";
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, current)).toBe(true);
+        expect(getWatchedProjects(current)).toEqual([RESOLVED_PROJECT]);
+        expect(getWatchedProjects("original-id")).toEqual([]);
+        await vi.advanceTimersByTimeAsync(2100);
+        expect(mockUpdateProjectIndex).toHaveBeenCalledOnce();
+        mockUpdateProjectIndex.mockClear();
+        await mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "new.destinationonly"), type: "update" }]);
+        await vi.advanceTimersByTimeAsync(2100);
+        expect(mockUpdateProjectIndex).toHaveBeenCalledOnce();
+        expect(mockUpdateProjectIndex.mock.calls[0][3]).toMatchObject({ projectId: current, allowCreate: false });
+        expect(native.subscribe).toHaveBeenCalledOnce();
+        expect(mockUnsubscribe).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+        mockCollectionName.mockReturnValue("codebase_test");
+        mockLoadProjectEffectiveProfile.mockResolvedValue(null);
+      }
+    });
+
+    it("lets an explicit stop cancel a handoff already running from a native event", async () => {
+      let current = "original-id";
+      let armed = false;
+      let explicitStop = false;
+      let entered!: () => void;
+      let release!: () => void;
+      const atTransfer = new Promise<void>(resolve => { entered = resolve; });
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const waitAtTransfer = async () => {
+        if (armed && !explicitStop) { entered(); await gate; }
+      };
+      mockProjectIdFromPath.mockImplementation(() => current);
+      mockCollectionName.mockImplementation(id => `codebase_${id}`);
+      mockGetCollectionInfo.mockImplementation(async name => {
+        if (name === "codebase_destination-id") await waitAtTransfer();
+        return { pointsCount: 1 };
+      });
+      mockUnsubscribe.mockImplementation(waitAtTransfer);
+      // Run the real asynchronous debounce callback explicitly so the assertion
+      // happens after both the handoff and the concurrent stop have settled.
+      const real = globalThis.setTimeout;
+      let runUpdate: (() => Promise<void>) | undefined;
+      const scheduler = vi.spyOn(globalThis, "setTimeout").mockImplementation(((fn: () => Promise<void>, ms: number, ...args: unknown[]) => {
+        if (ms !== 2000) return real(fn, ms, ...args);
+        runUpdate = () => fn();
+        return real(() => {}, 0);
+      }) as typeof setTimeout);
+      let updating: Promise<void> | undefined;
+      try {
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, current)).toBe(true);
+        await mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "file.ts"), type: "update" }]);
+        expect(runUpdate).toBeTypeOf("function");
+        current = "destination-id";
+        armed = true;
+        updating = runUpdate?.();
+        await atTransfer;
+        explicitStop = true;
+        const stop = stopWatching(TEST_PROJECT);
+        release();
+        await Promise.all([updating, stop]);
+        expect(isWatching(TEST_PROJECT)).toBe(false);
+        expect(mockUnsubscribe).toHaveBeenCalledOnce();
+      } finally {
+        release();
+        await updating;
+        scheduler.mockRestore();
+        await stopWatching(TEST_PROJECT);
+        mockUnsubscribe.mockImplementation(async () => {});
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+        mockCollectionName.mockReturnValue("codebase_test");
+      }
     });
 
     it("subscribes without Qdrant and retries the effective profile on a later event", async () => {
@@ -310,6 +447,40 @@ describe("watcher (unit)", () => {
   });
 
   describe("stopWatching", () => {
+    it("cancels another pending repair when a native unsubscribe fails during shutdown", async () => {
+      const other = path.resolve(TEST_PROJECT, "../pending-repair");
+      const locks = await import("../../src/services/lock.js");
+      const inspect = vi.spyOn(locks, "isProjectIdentityLocked");
+      let blocked = true;
+      inspect.mockImplementation(async (id, op) => blocked && id === "pending-id" && op === "prune");
+      mockProjectIdFromPath.mockImplementation(p => p === other ? "pending-id" : "test-project-id");
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
+      try {
+        expect(await startWatching(TEST_PROJECT)).toBe(true);
+        const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
+        const before = retryTimer.mock.calls.length;
+        const pending = new PendingIndexRepairsError(["source pending"], "pending-id");
+        await expect(withRepairWatcher(other, Promise.reject(pending))).rejects.toBe(pending);
+        expect(retryTimer.mock.calls.length).toBe(before + 1);
+        const signal = retryTimer.mock.calls[before][2]?.signal;
+        const timer = retryTimer.mock.results[before].value;
+        expect(signal?.aborted).toBe(false);
+        const failure = new Error("native unsubscribe failed");
+        mockUnsubscribe.mockRejectedValueOnce(failure);
+        await expect(stopAllWatchers()).rejects.toBe(failure);
+        blocked = false;
+        expect(signal?.aborted).toBe(true);
+        await expect(timer).rejects.toMatchObject({ name: "AbortError" });
+        expect(retryTimer.mock.calls.length).toBe(before + 1);
+        expect((await import("@parcel/watcher")).default.subscribe).toHaveBeenCalledTimes(1);
+        expect(isWatching(other)).toBe(false);
+      } finally {
+        inspect.mockRestore();
+        await stopAllWatchers();
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+      }
+    });
+
     it("stops an active watcher and releases lock", async () => {
       await startWatching(TEST_PROJECT);
       expect(isWatching(TEST_PROJECT)).toBe(true);
@@ -317,7 +488,7 @@ describe("watcher (unit)", () => {
       await stopWatching(TEST_PROJECT);
       expect(isWatching(TEST_PROJECT)).toBe(false);
       expect(mockUnsubscribe).toHaveBeenCalled();
-      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch");
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
     });
 
     it("does nothing for a non-watched project", async () => {
@@ -1061,9 +1232,26 @@ describe("watcher (unit)", () => {
   // ── ensureWatcherStarted ───────────────────────────────────────────────
 
   describe("startWatchingAutomatically", () => {
-    it("preserves automatic startup when the mode is unset", async () => {
+    it("preserves automatic startup for an existing index when the mode is unset", async () => {
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 0 });
       await expect(startWatchingAutomatically(TEST_PROJECT)).resolves.toBe(true);
       expect(isWatching(TEST_PROJECT)).toBe(true);
+    });
+
+    it("releases the watch lock without subscribing when the index was removed", async () => {
+      mockGetCollectionInfo.mockResolvedValue(null);
+      await expect(startWatchingAutomatically(TEST_PROJECT)).resolves.toBe(false);
+      expect(isWatching(TEST_PROJECT)).toBe(false);
+      expect(mockReleaseProjectLock).toHaveBeenCalled();
+      expect((await import("@parcel/watcher")).default.subscribe).not.toHaveBeenCalled();
+    });
+
+    it("releases the watch lock and preserves index lookup failures", async () => {
+      const unavailable = new Error("Qdrant unavailable");
+      mockGetCollectionInfo.mockRejectedValueOnce(unavailable);
+      await expect(startWatchingAutomatically(TEST_PROJECT)).rejects.toBe(unavailable);
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
+      expect(isWatching(TEST_PROJECT)).toBe(false);
     });
 
     it.each(["manual", "off", "git"])("does no watcher work in %s mode", async (mode) => {
@@ -1269,6 +1457,24 @@ describe("watcher (unit)", () => {
   // ── Graceful degradation ───────────────────────────────────────────────
 
   describe("graceful degradation on update failure", () => {
+    it("reports both the pending repair and an unreadable ignore filter", async () => {
+      vi.useFakeTimers();
+      try {
+        await startWatching(TEST_PROJECT);
+        vi.mocked(createIgnoreFilter).mockImplementationOnce(() => { throw new Error("cannot read .gitignore"); });
+        mockUpdateProjectIndex.mockRejectedValueOnce(new PendingIndexRepairsError(["source remains unreadable"], "test-project-id"));
+        mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "file.ts"), type: "update" }]);
+        await vi.advanceTimersByTimeAsync(2100);
+
+        expect(logger.error).toHaveBeenCalledWith("Watch auto-update failed", expect.objectContaining({
+          error: expect.stringMatching(/source remains unreadable[\s\S]*cannot read \.gitignore/),
+        }));
+        expect(isWatching(TEST_PROJECT)).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("logs error but keeps watcher running when update fails", async () => {
       vi.useFakeTimers();
       vi.mocked(shouldIgnore).mockReturnValue(false);

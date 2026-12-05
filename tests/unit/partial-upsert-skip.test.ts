@@ -60,6 +60,21 @@ afterEach(() => {
 });
 
 describe("upsertPreEmbeddedChunks partial failure handling", () => {
+  it.each(["next batch", "retry", "per-point retry"] as const)("starts no %s upsert once the indexing lock is lost", async phase => {
+    const { getClient, upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
+    let owned = true;
+    const upsert = vi.spyOn(getClient(), "upsert").mockImplementation(async () => {
+      if (phase === "per-point retry" && upsert.mock.calls.length <= 3) throw new Error("batch rejected");
+      owned = false;
+      if (phase === "retry") throw new Error("connection closed");
+      return { status: "completed", operation_id: 1 };
+    });
+    const count = phase === "next batch" ? 101 : 2;
+    const points = Array.from({ length: count }, (_, n) => point(String(n), "file.ts"));
+    await upsertPreEmbeddedChunks("codebase_test", points, () => owned);
+    expect(upsert).toHaveBeenCalledTimes(phase === "per-point retry" ? 4 : 1);
+  });
+
   it("throws when a point still fails after the per-point fallback", async () => {
     const { upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
 

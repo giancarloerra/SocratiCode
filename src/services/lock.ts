@@ -89,6 +89,7 @@ export async function acquireIdentityLock(
   onCompromised?: (err: Error) => void | Promise<void>,
   projectPath: string = projectId,
   reentrant = true,
+  owner?: "reclamation",
 ): Promise<boolean> {
   ensureLockDir();
 
@@ -140,7 +141,8 @@ export async function acquireIdentityLock(
     // Always stamp our PID into the lock file after acquiring it — even if the file
     // already existed with a stale PID from a prior run. getLockHolderPid reads this
     // to identify which process currently owns the lock across process boundaries.
-    fs.writeFileSync(filePath, `${process.pid}\n`, "utf-8");
+    const stamp = operation === "watch" && owner === "reclamation" ? `${process.pid}\nreclamation\n` : `${process.pid}\n`;
+    fs.writeFileSync(filePath, stamp, "utf-8");
 
     heldLocks.set(key, release);
     logger.debug("Acquired project lock", { projectPath, operation, key });
@@ -234,6 +236,16 @@ export class LockInspectionError extends Error {
   }
 }
 
+/** Called after observing a held watch lock. A native watcher, including older versions, records only its PID. */
+export function watchLockRecordsWatcher(projectId: string): boolean {
+  try {
+    return /^[1-9]\d*$/.test(fs.readFileSync(lockFilePath(identityLockKey(projectId, "watch")), "utf-8").trim());
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw new LockInspectionError(projectId, "watch", error);
+  }
+}
+
 /** Check a lock by identity; throws LockInspectionError when the answer is unknown rather than answering false. */
 export async function isProjectIdentityLocked(projectId: string, operation: string): Promise<boolean> {
   try {
@@ -259,10 +271,10 @@ export async function isProjectIdentityLocked(projectId: string, operation: stri
  * Read the PID stored in the lock file and verify the process is still alive.
  * Returns the PID if the lock is held by a live process, or null otherwise.
  */
-export async function getLockHolderPid(projectPath: string, operation: string): Promise<number | null> {
+export async function getLockHolderPid(projectPath: string, operation: string, projectId?: string): Promise<number | null> {
   ensureLockDir();
 
-  const key = lockKey(projectPath, operation);
+  const key = projectId === undefined ? lockKey(projectPath, operation) : identityLockKey(projectId, operation);
   const filePath = lockFilePath(key);
 
   if (!fs.existsSync(filePath)) return null;
@@ -300,8 +312,8 @@ export async function getLockHolderPid(projectPath: string, operation: string): 
  * On Windows: uses `taskkill /F /PID` since cross-process SIGTERM is not supported.
  * Returns true if the termination signal was sent successfully, false otherwise.
  */
-export async function terminateLockHolder(projectPath: string, operation: string): Promise<{ terminated: boolean; pid: number | null }> {
-  const pid = await getLockHolderPid(projectPath, operation);
+export async function terminateLockHolder(projectPath: string, operation: string, projectId?: string): Promise<{ terminated: boolean; pid: number | null }> {
+  const pid = await getLockHolderPid(projectPath, operation, projectId);
   if (pid === null) {
     return { terminated: false, pid: null };
   }

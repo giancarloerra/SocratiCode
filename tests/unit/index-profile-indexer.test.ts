@@ -68,6 +68,7 @@ vi.mock("../../src/services/qdrant.js", () => ({
   deleteCollection: vi.fn(async () => undefined),
   deleteFileChunks: vi.fn(async (_collection: string, relativePath: string) => {
     deletedFiles.push(relativePath);
+    return true;
   }),
   deleteProjectMetadata: vi.fn(async () => undefined),
   ensureCollection: vi.fn(async () => {
@@ -80,7 +81,23 @@ vi.mock("../../src/services/qdrant.js", () => ({
   // Returning null leaves the reconciliation gate closed, which is what these
   // tests assume: they exercise profile compatibility, not interrupted recovery.
   loadIndexingStatus: vi.fn(async () => null),
-  listIndexedFilePaths: vi.fn(async () => new Set<string>()),
+  listIndexedFilePaths: vi.fn(async (_name: string, _limit: number | undefined, visit?: (file: string, hash: string, id: string) => void) => {
+    const { chunkId } = await import("../../src/services/indexer.js");
+    const paths = new Set<string>();
+    for (const [file, hash] of storedHashes ?? []) {
+      const written = upsertedBatches.flat().filter(p => {
+        const payload = p.payload as { relativePath: string; contentHash: string };
+        return payload.relativePath === file && payload.contentHash === hash;
+      });
+      // The manually seeded baseline files each start with one chunk.
+      const ids = written.map(point => String(point.id)).sort();
+      if (!ids.length && !deletedFiles.includes(file)) ids.push(chunkId(file, 1));
+      if (ids.length) paths.add(file);
+      for (const id of new Set(ids)) visit?.(file, hash, id);
+    }
+    return paths;
+  }),
+  pruneSupersededFileChunks: vi.fn(async () => true),
   loadProjectEffectiveProfile: vi.fn(async () => storedProfile),
   loadProjectHashes: vi.fn(async () =>
     storedHashes === null ? null : new Map(storedHashes),
@@ -227,8 +244,24 @@ describe("code-index effective profile compatibility", () => {
 
     await indexer[method](project, undefined, undefined, gitTarget ? target : undefined);
 
-    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "notes.txt", gitTarget);
-    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget);
+    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "notes.txt", gitTarget, expect.any(Function), expect.any(Function));
+    expect(deleteFileChunks).toHaveBeenCalledWith(`codebase_${target.projectId}`, "removed.txt", gitTarget, expect.any(Function), expect.any(Function));
+  });
+
+  it.each(["updateProjectIndex", "indexProject"] as const)("%s reloads another writer's file hashes after acquiring the lock", async (entry) => {
+    const indexer = await loadIndexer();
+    const project = await createProject("kept.txt", "unchanged");
+    collectionInfo = { pointsCount: 1, status: "green" };
+    storedHashes = new Map([["kept.txt", indexer.hashContent("unchanged")]]);
+    await indexer[entry](project);
+
+    // The other writer added a multi-chunk file while this session was idle.
+    storedHashes = new Map([["kept.txt", indexer.hashContent("unchanged")], ["shortened.txt", indexer.hashContent("older content")]]);
+    await fsp.writeFile(path.join(project, "shortened.txt"), "short");
+    await indexer[entry](project);
+
+    expect(deletedFiles).toEqual(["shortened.txt"]);
+    expect(savedMetadata.at(-1)?.hashes.get("shortened.txt")).toBe(indexer.hashContent("short"));
   });
 
   it("Git refresh preserves legacy profiles, reloads hashes, and keeps locks and writes tied to the captured identity", async () => {

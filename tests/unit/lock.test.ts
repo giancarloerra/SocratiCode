@@ -187,6 +187,18 @@ describe("lock", () => {
   });
 
   describe("getLockHolderPid", () => {
+    it("looks up the captured identity even when the checkout now resolves differently", async () => {
+      const captured = "socraticode-test-removal-identity";
+      await acquireProjectLock(TEST_PROJECT, "watch", undefined, { projectId: captured });
+      vi.mocked(lockfile.check).mockClear();
+      // This process owns the fixture, so the self-signal guard must still apply.
+      expect(await getLockHolderPid(TEST_PROJECT, "watch", captured)).toBeNull();
+      expect(await terminateLockHolder(TEST_PROJECT, "watch", captured)).toEqual({ terminated: false, pid: null });
+      expect(vi.mocked(lockfile.check).mock.calls.map(([file]) => file)).toEqual([
+        path.join(LOCK_DIR, `${captured}-watch`), path.join(LOCK_DIR, `${captured}-watch`),
+      ]);
+    });
+
     it("returns null when no lock file exists", async () => {
       const result = await getLockHolderPid("/tmp/nonexistent-project-xyzzy", "index");
       expect(result).toBe(null);

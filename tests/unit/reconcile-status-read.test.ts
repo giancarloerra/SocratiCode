@@ -153,6 +153,16 @@ describe("loadIndexingStatus", () => {
     expect(await loadIndexingStatus("codebase_x")).toBe("in-progress");
   });
 
+  it.each([
+    [{ "file.ts": "pending-chunk-repair" }, "in-progress"],
+    [{ "pending-chunk-repair": "0123456789abcdef" }, "completed"],
+  ] as const)("reports a legacy completion according to pending hash values", async (hashes, expected) => {
+    const { loadIndexingStatus, getProjectMetadata } = await import("../../src/services/qdrant.js");
+    retrieveBehaviour = () => [{ payload: { indexingStatus: "completed", fileHashes: JSON.stringify(hashes) } }];
+    expect(await loadIndexingStatus("codebase_x")).toBe(expected);
+    expect((await getProjectMetadata("codebase_x"))?.indexingStatus).toBe(expected);
+  });
+
   it("treats an absent status as completed, for records written before the field", async () => {
     const { loadIndexingStatus } = await import("../../src/services/qdrant.js");
     retrieveBehaviour = () => [{ payload: { projectPath: "/p" } }];

@@ -380,7 +380,7 @@ When `codebase_index` is called:
 5. FILE SCANNING & CHUNKING (parallel batches of 50 files)
    ├── Read file content (skip if > 5 MB or unreadable)
    ├── Hash content: SHA-256 → 16-char prefix
-   ├── Skip if hash matches existing (re-index mode)
+   ├── During re-indexing, skip when the file and stored chunks agree with the manifest
    ├── Chunk using three-tier strategy:
    │   ├── Minified/bundled (avg line length > 500): character-based chunking
    │   │   └── Splits at safe boundaries (newline, space, semicolon, comma)
@@ -466,16 +466,22 @@ When `codebase_update` is called:
 2. Enumerate current files on disk
    └── Same filtering as full index (extensions, ignore rules)
 
-3. Compare against in-memory hash map
-   ├── File hash matches → skip (unchanged)
-   ├── File hash differs → delete old chunks, re-chunk, re-embed, upsert
-   ├── File not in hash map → new file, chunk, embed, upsert
-   └── Hash map entry not on disk → deleted file, remove chunks
+3. Compare each file with the persisted hash and stored chunks
+   ├── File, manifest and stored chunk hashes agree → skip
+   ├── Changed file or inconsistent chunks → replace that file’s chunks
+   ├── New file → chunk, embed and upsert
+   └── Previously tracked file no longer on disk → remove its chunks
 
 4. Return delta: { added, updated, removed, chunksCreated, cancelled }
 ```
 
-> **Note**: File content hashes are persisted in Qdrant after each batch. On server restart, hashes are loaded from Qdrant on first use, so incremental updates remain truly incremental across restarts.
+Each writer reloads file hashes after it acquires the project’s index lock. For an existing nonempty index, both indexing entry points read the stored paths and file hashes in pages of up to 1,000 points. Replacing a point under its existing ID can leave both the manifest and the total point count unchanged. The scan requests the relative path and file hash together with each point’s ID. A per-file fingerprint compares the stored IDs with those produced by the active chunker. The first check of an older index, or a change of package version, computes expected IDs locally. Subsequent updates reuse that fingerprint when the source hash and stored IDs agree. Healthy files keep their embeddings. Each indexing write stores the excerpt and its source-file hash together. The scan relies on that relationship when validating stored points.
+
+An in-progress checkpoint records `pending-chunk-repair` for each previously tracked file whose stored chunks need replacement. Once the replacement finishes, the checkpoint records the verified file hash. Older writers also recognize the pending entry as changed and can remove its points if the file has disappeared. If a repair file cannot be read or chunked, the updater processes other files and deletions, leaves the repair pending, and reports the error. The next update retries that file. In automatic watcher mode, an index, update or startup recovery that finishes with isolated repair errors starts file watching so a later file change can retry. An active watcher refreshes its ignore rules after a partial update so it can index later edits to newly eligible files. The original error remains visible. If indexing completes and watcher startup then fails, the update reports the watcher error separately. If directory enumeration or extensionless file detection fails, both indexing paths preserve the affected indexed files and report the read error after processing unrelated changes. Confirmed removals and exclusions still take effect. Current writers checkpoint unclaimed paths separately from the legacy file list. For repairs, the writer keeps stored points while preparing embeddings, upserts the replacement, then removes obsolete IDs in bounded pages. An unclaimed path enters the legacy list after successful replacement or when a confirmed deletion has already removed its points and the source returns. Before removing an omitted file, the writer checks again whether it is indexable under the scan’s rules. Independent graph and context updates continue while a file repair is pending.
+
+A watcher started to retry a failed repair uses the identity of the failed index. When a checkout switches to an existing index, the watcher takes that index’s watch lock, reloads its file filters and schedules an update on the same native subscription. The queue retains edits during the transfer and while another writer holds the destination index lock. An ordinary subscription that takes over a repair adopts the same identity guard. If the checkout has no index, the watcher keeps its original registration so file edits can resume the repair when the checkout returns. If removal temporarily blocks a repair watcher, it waits in the background and checks whether the index survived. It catches up edits made while waiting. An explicit watcher stop or server shutdown cancels the pending start. A native subscription error is reported alongside the original repair error. Ordinary file watchers continue to follow branch changes.
+
+A v1.16.2 writer can report a completed run while an unreadable file still carries a pending hash. Current readers report the index as incomplete until the pending file is repaired or its removal is confirmed. An older writer can also drop a missing, unreadable file from its manifest, including a newer writer’s supplemental recovery entry. After access returns, a normal update discovers the file again. A writer that loses its lock stops issuing chunk writes, deletions, retries and metadata checkpoints. An already submitted request can still finish. Git-triggered cleanup checks the captured branch and commit before each deletion and retry.
 
 ---
 
@@ -1164,15 +1170,24 @@ Returns: Cancellation confirmation with current phase, or orphan process termina
 ```
 Parameters:
   projectPath: string  — Absolute path (required)
+  expectedProjectId: string  — Optional identity guard for a retry
 
 Returns: Confirmation message
 
 Behaviour:
-  1. Stops the file watcher (if active) to prevent updates on a deleted index.
-  2. Cancels any in-progress indexing or incremental update and waits for it to
-     drain (up to 30 s timeout — proceeds anyway if it does not stop in time).
-  3. Waits for any in-flight code graph build to finish.
-  4. Deletes the vector collection, graph, context artifacts, and metadata.
+  1. Blocks new writers for the project identity on this host and waits for an in-process graph build.
+  2. Reserves the graph and context locks. If either is busy, removal returns with watching still active.
+  3. Stops watchers, requests cancellation of in-process indexing and waits up to five minutes for it to drain.
+     Acquires the index and watch locks before deleting any data.
+     A busy lock, drain timeout or loss of ownership before the first deletion leaves the index in place and retains this process's Git refresh registration. The response gives the reason.
+     If removal stopped a local watcher or signaled a remote one, the response explains how to restore watching.
+     Lock checks, owner lookup and release polling use the identity captured at the start.
+  4. Removes the code, graph, context and metadata for that identity and releases the locks.
+     A refused collection drop preserves its metadata. Other storage failures report that
+     removal may be partial. The retry command includes the original project ID and refuses a
+     checkout that now resolves to another index. Retry that command to finish, or follow the watcher guidance
+     if you intend to keep the index. Delayed automatic watcher starts check that the index
+     still exists before subscribing.
 ```
 
 #### `codebase_watch`
