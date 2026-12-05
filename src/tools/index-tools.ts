@@ -235,6 +235,17 @@ export async function reclaimProjectIdentity(
   }
 }
 
+async function startWatcherAfterIndexing(projectPath: string, notices?: string[]): Promise<boolean> {
+  try {
+    return await startWatchingAutomatically(projectPath);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    logger.warn("File watcher could not start after completed indexing", { projectPath, error: detail });
+    notices?.push("", `File watcher startup failed: ${detail}`);
+    return false;
+  }
+}
+
 export async function handleIndexTool(
   name: string,
   args: Record<string, unknown>,
@@ -315,7 +326,7 @@ export async function handleIndexTool(
 
           // Auto-start watcher only if indexing completed (not cancelled)
           if (!result.cancelled && !isWatching(resolved)) {
-            const started = await startWatchingAutomatically(resolved);
+            const started = await startWatcherAfterIndexing(resolved);
             if (started) {
               logger.info("Auto-started file watcher", { projectPath: resolved });
             }
@@ -379,7 +390,7 @@ export async function handleIndexTool(
 
       // Auto-start watcher after successful update (not cancelled)
       if (!result.cancelled && !isWatching(resolved)) {
-        const started = await startWatchingAutomatically(resolved);
+        const started = await startWatcherAfterIndexing(resolved, lines);
         if (started) {
           logger.info("Auto-started file watcher after update", { projectPath: resolved });
         }
@@ -393,6 +404,17 @@ export async function handleIndexTool(
       const resolved = path.resolve(projectPath);
       const projectId = projectIdFromPath(resolved);
       let refusal: string | undefined;
+      const stoppedWatchers = new Set<string>();
+      let remoteWatcherStopped = false;
+      function explainRefusal(reason: string): string {
+        if (!stoppedWatchers.size && !remoteWatcherStopped) return reason;
+        const lines = [reason, "", "To restore file watching after the refused removal:"];
+        for (const watched of stoppedWatchers) {
+          lines.push(`  codebase_watch ${JSON.stringify({ action: "start", projectPath: watched })}`);
+        }
+        if (remoteWatcherStopped) lines.push("  In the other watcher's original checkout, run codebase_watch with action=start.");
+        return lines.join("\n");
+      }
       const barrier = await acquireReclamationBarrier(projectId, async () => {
         stopGitRefresh(resolved);
         // How long to wait for a SIGTERM'd cross-process to release its lock
@@ -404,20 +426,21 @@ export async function handleIndexTool(
         const DRAIN_TIMEOUT_MS = 5 * 60_000;
 
         /**
-         * Poll until isProjectLocked returns false or the timeout elapses.
+         * Poll the captured identity until its lock is released or the timeout elapses.
          * Used after sending SIGTERM so we wait for the other process to exit
          * and release the lock before proceeding with the destructive delete.
          */
-        async function waitForLockRelease(operation: string): Promise<void> {
+        async function waitForLockRelease(operation: string): Promise<boolean> {
           const start = Date.now();
           while (Date.now() - start < LOCK_RELEASE_TIMEOUT_MS) {
-            if (!(await isProjectLocked(resolved, operation))) return;
+            if (!(await isProjectIdentityLocked(projectId, operation))) return true;
             await new Promise((r) => setTimeout(r, 200));
           }
           logger.warn("Lock was not released within timeout after SIGTERM, checking exclusive locks before removal", {
             projectPath: resolved,
             operation,
           });
+          return false;
         }
 
         // A native subscription may still be attaching under the watch lock.
@@ -425,7 +448,10 @@ export async function handleIndexTool(
         const watchDeadline = Date.now() + LOCK_RELEASE_TIMEOUT_MS;
         while (true) {
           for (const watched of new Set([resolved, ...getWatchedProjects(projectId)])) {
-            if (isWatching(watched)) await stopWatching(watched);
+            if (isWatching(watched)) {
+              await stopWatching(watched);
+              stoppedWatchers.add(watched);
+            }
           }
           if (!holdsProjectLock(resolved, "watch", projectId)) break;
           if (Date.now() >= watchDeadline) {
@@ -436,11 +462,11 @@ export async function handleIndexTool(
         }
 
         // 1b. Terminate watcher in another process (cross-process)
-        if (await isProjectLocked(resolved, "watch")) {
-          const { terminated, pid } = await terminateLockHolder(resolved, "watch");
+        if (await isProjectIdentityLocked(projectId, "watch")) {
+          const { terminated, pid } = await terminateLockHolder(resolved, "watch", projectId);
           if (terminated) {
             logger.info("Sent SIGTERM to cross-process watcher before remove", { pid, projectPath: resolved });
-            await waitForLockRelease("watch");
+            remoteWatcherStopped = await waitForLockRelease("watch");
           }
         }
 
@@ -476,8 +502,8 @@ export async function handleIndexTool(
         // 2b. Terminate indexing in another process (cross-process only — skip if we
         // already handled it in-process, because terminateLockHolder cannot signal our
         // own PID and would otherwise log a misleading "failed to terminate" warning).
-        if (!wasIndexingInThisProcess && (await isProjectLocked(resolved, "index"))) {
-          const { terminated, pid } = await terminateLockHolder(resolved, "index");
+        if (!wasIndexingInThisProcess && (await isProjectIdentityLocked(projectId, "index"))) {
+          const { terminated, pid } = await terminateLockHolder(resolved, "index", projectId);
           if (terminated) {
             logger.info("Sent SIGTERM to cross-process indexing before remove", { pid, projectPath: resolved });
             await waitForLockRelease("index");
@@ -492,9 +518,12 @@ export async function handleIndexTool(
           await awaitGraphBuild(resolved);
         }
         return true;
+      }).catch((error: unknown) => {
+        if (!stoppedWatchers.size && !remoteWatcherStopped) throw error;
+        throw new Error(explainRefusal(error instanceof Error ? error.message : String(error)), { cause: error });
       });
       if (!barrier) {
-        return refusal ?? `Cannot remove index for ${projectPath}: another writer or removal holds a required lock. Retry after it stops.`;
+        return explainRefusal(refusal ?? `Cannot remove index for ${projectPath}: another writer or removal holds a required lock. Retry after it stops.`);
       }
       try {
         const assertOwned = () => {

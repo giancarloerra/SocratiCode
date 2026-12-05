@@ -259,10 +259,10 @@ export async function isProjectIdentityLocked(projectId: string, operation: stri
  * Read the PID stored in the lock file and verify the process is still alive.
  * Returns the PID if the lock is held by a live process, or null otherwise.
  */
-export async function getLockHolderPid(projectPath: string, operation: string): Promise<number | null> {
+export async function getLockHolderPid(projectPath: string, operation: string, projectId?: string): Promise<number | null> {
   ensureLockDir();
 
-  const key = lockKey(projectPath, operation);
+  const key = projectId === undefined ? lockKey(projectPath, operation) : identityLockKey(projectId, operation);
   const filePath = lockFilePath(key);
 
   if (!fs.existsSync(filePath)) return null;
@@ -300,8 +300,8 @@ export async function getLockHolderPid(projectPath: string, operation: string): 
  * On Windows: uses `taskkill /F /PID` since cross-process SIGTERM is not supported.
  * Returns true if the termination signal was sent successfully, false otherwise.
  */
-export async function terminateLockHolder(projectPath: string, operation: string): Promise<{ terminated: boolean; pid: number | null }> {
-  const pid = await getLockHolderPid(projectPath, operation);
+export async function terminateLockHolder(projectPath: string, operation: string, projectId?: string): Promise<{ terminated: boolean; pid: number | null }> {
+  const pid = await getLockHolderPid(projectPath, operation, projectId);
   if (pid === null) {
     return { terminated: false, pid: null };
   }

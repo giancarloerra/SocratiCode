@@ -272,7 +272,12 @@ async function resumeProject(
       });
       // Now start the watcher after recovery — only if not cancelled
       if (!result.cancelled && !isWatching(resolvedPath)) {
-        const started = await startWatchingAutomatically(resolvedPath);
+        const started = await startWatchingAutomatically(resolvedPath).catch((error: unknown) => {
+          logger.warn("Auto-resume: index recovery completed but file watcher startup failed", {
+            projectPath: resolvedPath, error: error instanceof Error ? error.message : String(error),
+          });
+          return false;
+        });
         if (started) {
           logger.info("Auto-resume: started file watcher after recovery", { projectPath: resolvedPath });
         }

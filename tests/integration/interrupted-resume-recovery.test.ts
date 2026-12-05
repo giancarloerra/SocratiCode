@@ -1114,10 +1114,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       }
       return getInfo(...args);
     });
+    const pending: Promise<unknown>[] = [];
     try {
       const start = startWatchingAutomatically(project);
+      pending.push(Promise.allSettled([start]));
       await vi.waitFor(() => expect(checking).toBe(true), { timeout: 10_000 });
       const remove = handleIndexTool("codebase_remove", { projectPath: project });
+      pending.push(Promise.allSettled([remove]));
       await vi.waitFor(() => expect(isReclamationBarrierHeld(projectId)).toBe(true), { timeout: 10_000 });
       releaseLookup();
       await start;
@@ -1126,6 +1129,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect(isWatching(project)).toBe(false);
     } finally {
       releaseLookup();
+      await Promise.all(pending);
       lookup.mockRestore();
       await stopWatching(project);
       await cleanupTestCollections(project);
@@ -1185,10 +1189,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       if (String(file) === path.join(project, "changed.txt")) return Promise.reject(new Error("pending source unreadable"));
       return read(file, ...args);
     });
+    const pending: Promise<unknown>[] = [];
     try {
       const update = expect(handleIndexTool("codebase_update", { projectPath: project })).rejects.toThrow(/pending source unreadable/);
+      pending.push(Promise.allSettled([update]));
       await vi.waitFor(() => expect(indexReleased).toBe(true), { timeout: 10_000 });
       const removal = handleIndexTool("codebase_remove", { projectPath: project });
+      pending.push(Promise.allSettled([removal]));
       await vi.waitFor(() => expect(deleting).toBe(true), { timeout: 10_000 });
       if (timing === "during") {
         resumeFailure();
@@ -1207,6 +1214,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     } finally {
       resumeFailure();
       resumeDelete();
+      await Promise.all(pending);
       releasing.mockRestore();
       deletion.mockRestore();
       blocked.mockRestore();
