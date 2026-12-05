@@ -317,7 +317,10 @@ async function attachWatcher(
     // A removal may have won since the first check, or released its locks
     // already. Only a still-held native watcher's ownership covers this repair.
     await assertNoReclamationBarrier(projectId);
-    if (!watchLockRecordsWatcher(projectId) || !await isProjectIdentityLocked(projectId, "watch")) {
+    const heldByWatcher = watchLockRecordsWatcher(projectId) && await isProjectIdentityLocked(projectId, "watch");
+    // The previous holder can release while we inspect its lock. A removal may now own it.
+    await assertNoReclamationBarrier(projectId);
+    if (!heldByWatcher || !watchLockRecordsWatcher(projectId)) {
       throw new RetryRepairWatch("File watcher lock changed during repair registration");
     }
   }
@@ -662,8 +665,9 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
   if (watcherStops.has(resolved) || watcherStops.has(allWatchers)) return Promise.resolve(false);
   const previous = repairWatchStarts.get(resolved);
   if (previous?.projectId === projectId && !previous.controller.signal.aborted) return previous.first;
-  // An earlier checkout can report its repair after this checkout already queued one.
-  if (projectIdFromPath(resolved) !== projectId) return Promise.resolve(false);
+  // An old report must not replace a newer checkout's pending start. If this is the
+  // first report, keep its identity so the deferred attempt can resume on return.
+  if (previous && projectIdFromPath(resolved) !== projectId) return Promise.resolve(false);
   previous?.controller.abort();
   const controller = new AbortController();
   const { signal } = controller;

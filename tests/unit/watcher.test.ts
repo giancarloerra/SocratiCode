@@ -224,13 +224,18 @@ describe("watcher (unit)", () => {
       await expect(withRepairWatcher(TEST_PROJECT, Promise.reject(repair))).rejects.toBe(repair);
     });
 
-    it.each(["released", "removal", "watcher", "released during inspection"] as const)("distinguishes a contended %s owner and catches up if registration was delayed", async owner => {
+    it.each(["released", "removal", "watcher", "released during inspection", "replaced by removal during inspection"] as const)("distinguishes a contended %s owner and catches up if registration was delayed", async owner => {
       const locks = await import("../../src/services/lock.js");
       let held = owner !== "released";
-      const inspect = vi.spyOn(locks, "isProjectIdentityLocked").mockImplementation(async (_id, op) => op === "watch" && held);
+      let native = owner === "watcher" || owner === "released during inspection" || owner === "replaced by removal during inspection";
+      const inspect = vi.spyOn(locks, "isProjectIdentityLocked").mockImplementation(async (_id, op) => {
+        if (op !== "watch") return false;
+        if (owner === "replaced by removal during inspection") native = false;
+        return held;
+      });
       vi.mocked(locks.watchLockRecordsWatcher).mockImplementation(() => {
         if (owner === "released during inspection") held = false;
-        return owner === "watcher" || owner === "released during inspection";
+        return native;
       });
       const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
       const before = retryTimer.mock.calls.length;

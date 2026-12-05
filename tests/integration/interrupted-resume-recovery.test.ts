@@ -1329,7 +1329,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each(["resume", "stop", "shutdown", "return to original checkout"] as const)("handles a pending repair watch after a refused removal (%s)", async action => {
+  it.each(["resume", "stop", "shutdown", "return to original checkout", "checkout changed before the report"] as const)("handles a pending repair watch after a refused removal (%s)", async action => {
     const project = path.join(await fsp.realpath(root), "refused-removal-watch");
     await writeFiles(project, { "file.txt": "original" });
     await indexProject(project);
@@ -1348,6 +1348,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await vi.waitFor(() => expect(entered).toBe(true));
       const retryTimer = vi.mocked((await import("node:timers/promises")).setTimeout);
       const before = retryTimer.mock.calls.length;
+      if (action === "checkout changed before the report") process.env.SOCRATICODE_PROJECT_ID = `${id}-elsewhere`;
       const pending = new PendingIndexRepairsError(["file.txt pending"], id);
       await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
       expect(retryTimer.mock.calls.length).toBe(before + 1);
@@ -1363,13 +1364,13 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       if (action === "return to original checkout") process.env.SOCRATICODE_PROJECT_ID = `${id}-elsewhere`;
       release();
       expect(await removing).toBeNull();
-      if (action === "return to original checkout") {
+      if (action === "return to original checkout" || action === "checkout changed before the report") {
         await timer;
         await vi.waitFor(() => expect(retryTimer.mock.calls.length).toBeGreaterThan(before + 1), { timeout: 4_000 });
         expect(isWatching(project)).toBe(false);
         delete process.env.SOCRATICODE_PROJECT_ID;
       }
-      if (action === "resume" || action === "return to original checkout") {
+      if (action === "resume" || action === "return to original checkout" || action === "checkout changed before the report") {
         await vi.waitFor(async () => {
           expect(isWatching(project)).toBe(true);
           expect((await loadProjectHashes(collectionName(id)))?.get("file.txt")).toBe(hashContent("changed while removal held the lock"));
