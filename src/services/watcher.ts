@@ -598,7 +598,7 @@ export async function startWatching(
   }
 }
 
-/** Report the first attempt immediately; only a removal barrier defers registration. */
+/** Start a repair watcher, queuing behind removal or a superseded registration when necessary. */
 function startRepairWatch(projectPath: string, projectId: string, onProgress?: (message: string) => void): Promise<boolean> {
   const resolved = path.resolve(projectPath);
   if (watcherStops.has(resolved) || watcherStops.has(allWatchers)) return Promise.resolve(false);
@@ -610,25 +610,33 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
   const controller = new AbortController();
   const { signal } = controller;
   const attempt = () => startWatching(resolved, onProgress, true, projectId, signal);
-  const initial = attempt();
-  const first = initial.catch((error: unknown) => {
+  const catchUp = (started: boolean) => {
+    const subscription = subscriptions.get(resolved);
+    if (started && !signal.aborted && subscription?.projectId === projectId) subscription.scheduleUpdate();
+  };
+  // A cancelled native registration can still hold its watch lock. Chain the
+  // actual attempt while reporting a queued replacement to its caller immediately.
+  const initial = previous ? previous.done.then(attempt) : attempt();
+  const first = previous ? Promise.resolve(false) : initial.catch((error: unknown) => {
     if (error instanceof ReclamationBarrierError) return false;
     throw error;
   });
   const finishRegistration = async () => {
     try {
-      await initial;
+      const started = await initial;
+      if (previous) catchUp(started);
       return;
     } catch (error) {
-      if (!(error instanceof ReclamationBarrierError)) return; // The initial caller receives this error.
+      if (!(error instanceof ReclamationBarrierError)) {
+        if (previous) throw error; // A queued caller has already returned.
+        return; // The immediate caller receives its initial error.
+      }
     }
     while (!signal.aborted) {
       await delay(DEBOUNCE_MS, undefined, { signal, ref: false });
       if (getWatcherMode() !== "auto" || signal.aborted) return;
       try {
-        const started = await attempt();
-        const subscription = subscriptions.get(resolved);
-        if (started && !signal.aborted && subscription?.projectId === projectId) subscription.scheduleUpdate();
+        catchUp(await attempt());
         return;
       } catch (error) {
         if (!(error instanceof ReclamationBarrierError)) throw error;

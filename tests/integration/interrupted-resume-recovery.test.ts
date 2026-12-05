@@ -1413,6 +1413,78 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each(["resume", "stop"] as const)("drains superseded registrations before reusing their identity (%s)", async action => {
+    const project = path.join(await fsp.realpath(root), "superseded-registration");
+    await writeFiles(project, { "file.txt": "initial" });
+    const originalId = projectIdFromPath(project);
+    const nextId = `${originalId}-other`;
+    const previousId = process.env.SOCRATICODE_PROJECT_ID;
+    const { isProjectIdentityLocked } = await import("../../src/services/lock.js");
+    const client = getClient();
+    const get = client.getCollection.bind(client);
+    let entered = false;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const request = (id: string) => startWatchingAutomatically(project, undefined, id);
+    const active: Promise<unknown>[] = [];
+    let lookup: { mockRestore(): void } | undefined;
+    try {
+      for (const id of [nextId, originalId]) {
+        process.env.SOCRATICODE_PROJECT_ID = id;
+        await indexProject(project);
+      }
+      process.env.SOCRATICODE_WATCHER = "auto";
+      lookup = vi.spyOn(client, "getCollection").mockImplementation(async (...args) => {
+        if (!entered && args[0] === collectionName(originalId)) { entered = true; await gate; }
+        return get(...args);
+      });
+      const first = request(originalId);
+      active.push(first);
+      await vi.waitFor(() => expect(entered).toBe(true));
+      process.env.SOCRATICODE_PROJECT_ID = nextId;
+      const middle = request(nextId);
+      active.push(middle);
+      process.env.SOCRATICODE_PROJECT_ID = originalId;
+      const last = request(originalId);
+      active.push(last);
+      // The two new repairs report promptly even though the original registration
+      // still owns the watch lock and is suspended inside a Qdrant request.
+      expect(await Promise.all([middle, last])).toEqual([false, false]);
+      expect(await isProjectIdentityLocked(originalId, "watch")).toBe(true);
+      let stopped = false;
+      const stop = action === "stop" ? stopWatching(project).then(() => { stopped = true; }) : undefined;
+      if (stop) active.push(stop);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(stopped).toBe(false);
+      await fsp.writeFile(path.join(project, "file.txt"), "changed during the handovers");
+      release();
+      await first;
+      if (stop) {
+        await stop;
+        expect(isWatching(project)).toBe(false);
+        expect(await isProjectIdentityLocked(originalId, "watch")).toBe(false);
+      } else {
+        await vi.waitFor(async () => {
+          expect(isWatching(project)).toBe(true);
+          expect((await loadProjectHashes(collectionName(originalId)))?.get("file.txt")).toBe(hashContent("changed during the handovers"));
+        }, { timeout: 12_000, interval: 150 });
+      }
+      expect(await isProjectIdentityLocked(nextId, "watch")).toBe(false);
+    } finally {
+      release();
+      await Promise.allSettled(active);
+      lookup?.mockRestore();
+      await stopWatching(project);
+      await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      for (const id of [originalId, nextId]) {
+        process.env.SOCRATICODE_PROJECT_ID = id;
+        await cleanupTestCollections(project);
+      }
+      if (previousId === undefined) delete process.env.SOCRATICODE_PROJECT_ID;
+      else process.env.SOCRATICODE_PROJECT_ID = previousId;
+    }
+  });
+
   it("stops a watcher registered through a second checkout of the removed identity", async () => {
     const first = path.join(await fsp.realpath(root), "first");
     const second = path.join(await fsp.realpath(root), "second");
