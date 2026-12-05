@@ -35,6 +35,7 @@ import type {
 } from "../types.js";
 import { logger } from "./logger.js";
 import { getClient, isAlreadyExistsError } from "./qdrant.js";
+import { ReclamationBarrierError } from "./reclamation-barrier.js";
 
 /** True when the error's cause chain holds a closed-socket error from undici or Node. */
 function isClosedSocketError(err: unknown): boolean {
@@ -75,12 +76,15 @@ type SymbolStoreClient = Pick<
  * same end state; a repeated `createCollection` answers "already exists", and
  * its caller must accept that reply.
  */
-function storeClient(): SymbolStoreClient {
+function storeClient(beforeDeleteCollection?: () => void): SymbolStoreClient {
   const qdrant = getClient();
   return {
     getCollections: (...args) => retryOnClosedSocket("getCollections", () => qdrant.getCollections(...args)),
     createCollection: (...args) => retryOnClosedSocket("createCollection", () => qdrant.createCollection(...args)),
-    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => qdrant.deleteCollection(...args)),
+    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => {
+      beforeDeleteCollection?.();
+      return qdrant.deleteCollection(...args);
+    }),
     upsert: (...args) => retryOnClosedSocket("upsert", () => qdrant.upsert(...args)),
     retrieve: (...args) => retryOnClosedSocket("retrieve", () => qdrant.retrieve(...args)),
     delete: (...args) => retryOnClosedSocket("delete", () => qdrant.delete(...args)),
@@ -1345,7 +1349,7 @@ export async function cleanStaleGenerations(
 
 /** Delete all symbol-graph data for a project (best-effort). */
 export async function deleteSymbolGraphData(projectId: string, beforeDelete?: () => void): Promise<void> {
-  const qdrant = storeClient();
+  const qdrant = storeClient(beforeDelete);
   const names = [
     symgraphMetaCollectionName(projectId),
     symgraphFileCollectionName(projectId),
@@ -1354,11 +1358,11 @@ export async function deleteSymbolGraphData(projectId: string, beforeDelete?: ()
   const existing = await qdrant.getCollections();
   for (const name of names) {
     if (existing.collections.some((c) => c.name === name)) {
-      beforeDelete?.();
       try {
         await qdrant.deleteCollection(name);
         collectionsReady.delete(name);
       } catch (err) {
+        if (beforeDelete && err instanceof ReclamationBarrierError) throw err;
         logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
           name,
           error: err instanceof Error ? err.message : String(err),
