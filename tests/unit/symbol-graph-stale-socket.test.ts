@@ -103,33 +103,6 @@ describe("symbol-graph store: requests on a connection closed during a slow step
     expect(upsert).toHaveBeenCalledTimes(2);
   });
 
-  it.each([true, false])("retries a closed deletion socket only while ownership is retained (lost: %s)", async loseOwnership => {
-    const { ReclamationBarrierError } = await import("../../src/services/reclamation-barrier.js");
-    const refused = new ReclamationBarrierError("p", "ownership lost before retry");
-    const { symgraphMetaCollectionName } = await import("../../src/config.js");
-    const route = `/collections/${symgraphMetaCollectionName("p")}`;
-    await ask({ type: "reset", close: { method: "DELETE", path: `^${route}$`, count: 1 } });
-    await store.ensureSymbolGraphCollections("p");
-    const client = qdrant.getClient();
-    const remove = client.deleteCollection.bind(client);
-    let lost = false;
-    vi.spyOn(client, "deleteCollection").mockImplementation(async (...args) => {
-      try {
-        return await remove(...args);
-      } catch (error) {
-        lost = loseOwnership;
-        throw error;
-      }
-    });
-    const removal = store.deleteSymbolGraphData("p", () => { if (lost) throw refused; });
-    if (loseOwnership) await expect(removal).rejects.toBe(refused);
-    else await removal;
-    const { requests } = await ask<{ requests: string[] }>({ type: "requests" });
-    const deletions = requests.filter(r => r.startsWith("DELETE "));
-    expect(deletions.filter(r => r === `DELETE ${route}`)).toHaveLength(loseOwnership ? 1 : 2);
-    if (loseOwnership) expect(deletions).toHaveLength(1);
-  });
-
   it("propagates a refused connection on the first attempt", async () => {
     const refused = transportError("ECONNREFUSED");
     const upsert = vi.spyOn(qdrant.getClient(), "upsert").mockRejectedValueOnce(refused);

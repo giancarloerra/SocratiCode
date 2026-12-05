@@ -3,7 +3,6 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import type { AsyncSubscription, Event } from "@parcel/watcher";
 import watcher from "@parcel/watcher";
 import { collectionName, projectIdFromPath } from "../config.js";
@@ -27,46 +26,18 @@ import {
   profileExtensionLanguageMap,
   resolveEffectiveIndexProfile,
 } from "./index-profile.js";
-import { FILE_SCAN_BATCH, isIndexingInProgress, PendingIndexRepairsError, updateProjectIndex } from "./indexer.js";
-import { acquireProjectLock, isProjectIdentityLocked, isProjectLocked, releaseProjectLock, watchLockRecordsWatcher } from "./lock.js";
+import { FILE_SCAN_BATCH, isIndexingInProgress, updateProjectIndex } from "./indexer.js";
+import { acquireProjectLock, isProjectLocked, releaseProjectLock } from "./lock.js";
 import { logger } from "./logger.js";
 import {
   getCollectionInfo,
   getProjectMetadata,
   loadProjectEffectiveProfile,
 } from "./qdrant.js";
-import { assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamation-barrier.js";
+import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
 
 /** Active subscriptions per project path */
-const subscriptions = new Map<string, AsyncSubscription & {
-  readonly projectId: string;
-  readonly repairId: string | undefined;
-  scheduleUpdate(): void;
-  useProjectId(projectId: string): void;
-}>();
-
-/** Serialize native listener changes for a checkout, even when they use different index identities. */
-const nativeOperations = new Map<string, Promise<void>>();
-
-function runNativeOperation<T>(resolvedPath: string, run: () => Promise<T>): Promise<T> {
-  const previous = nativeOperations.get(resolvedPath) ?? Promise.resolve();
-  const operation = previous.then(run);
-  const clear = () => { if (nativeOperations.get(resolvedPath) === settled) nativeOperations.delete(resolvedPath); };
-  // Its caller receives any error. Later operations only wait for cleanup.
-  const settled: Promise<void> = operation.then(clear, clear);
-  nativeOperations.set(resolvedPath, settled);
-  return operation;
-}
-
-/** Track a repair from its first registration attempt through any deferred retry. */
-const repairWatchStarts = new Map<string, {
-  projectId: string;
-  controller: AbortController;
-  first: Promise<boolean>;
-  done: Promise<void>;
-}>();
-const allWatchers = Symbol("all watchers");
-const watcherStops = new Map<string | typeof allWatchers, Promise<void>>();
+const subscriptions = new Map<string, AsyncSubscription>();
 
 /** Debounce timers per project */
 const debounceTimers = new Map<string, NodeJS.Timeout>();
@@ -249,13 +220,6 @@ function buildIgnoreGlobs(): string[] {
   ];
 }
 
-class RetryRepairWatch extends Error {}
-
-/** A busy removal or a changed checkout can temporarily prevent a repair from acquiring its watcher. */
-function shouldRetryRepairWatch(error: unknown): boolean {
-  return error instanceof ReclamationBarrierError || error instanceof RetryRepairWatch;
-}
-
 /**
  * Start watching a project directory for file changes.
  * Uses @parcel/watcher for native OS-level file watching (FSEvents on macOS,
@@ -267,23 +231,9 @@ function shouldRetryRepairWatch(error: unknown): boolean {
 export async function startWatching(
   projectPath: string,
   onProgress?: (message: string) => void,
-  requireExistingIndex = false,
-  repairProjectId?: string,
-  signal?: AbortSignal,
 ): Promise<boolean> {
   const resolvedPath = path.resolve(projectPath);
-  if (watcherStops.has(resolvedPath) || watcherStops.has(allWatchers)) return false;
-  return runNativeOperation(resolvedPath, () => attachWatcher(resolvedPath, onProgress, requireExistingIndex, repairProjectId, signal));
-}
 
-async function attachWatcher(
-  resolvedPath: string,
-  onProgress: ((message: string) => void) | undefined,
-  requireExistingIndex: boolean,
-  repairProjectId?: string,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  if (signal?.aborted || watcherStops.has(resolvedPath) || watcherStops.has(allWatchers)) return false;
   const watcherMode = getWatcherMode();
   if (watcherMode === "off" || watcherMode === "git") {
     const message = `File watcher disabled by SOCRATICODE_WATCHER=${watcherMode}`;
@@ -292,22 +242,14 @@ async function attachWatcher(
     return false;
   }
 
-  const existing = subscriptions.get(resolvedPath);
-  if (existing && repairProjectId === undefined) {
+  if (subscriptions.has(resolvedPath)) {
     onProgress?.(`Already watching ${resolvedPath}`);
-    return true;
-  }
-  const projectId = projectIdFromPath(resolvedPath);
-  if (repairProjectId !== undefined && repairProjectId !== projectId) throw new RetryRepairWatch("Waiting for the original repair checkout");
-  if (existing?.projectId === projectId) {
-    existing.useProjectId(projectId);
     return true;
   }
 
   try {
-    await assertNoReclamationBarrier(projectId);
+    await assertNoReclamationBarrier(projectIdFromPath(resolvedPath));
   } catch (err) {
-    if (repairProjectId !== undefined) throw err;
     const message = `Refusing to watch: ${err instanceof Error ? err.message : String(err)}`;
     logger.info(message, { projectPath: resolvedPath });
     onProgress?.(message);
@@ -316,89 +258,38 @@ async function attachWatcher(
 
   // Acquire cross-process lock for watching, non-reentrantly: a watch lock
   // this process already holds is another watcher's or reclamation's.
-  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false, projectId });
-  if (!lockAcquired && repairProjectId !== undefined) {
-    // A removal may have won since the first check, or released its locks
-    // already. Only a still-held native watcher's ownership covers this repair.
-    await assertNoReclamationBarrier(projectId);
-    const heldByWatcher = watchLockRecordsWatcher(projectId) && await isProjectIdentityLocked(projectId, "watch");
-    // The previous holder can release while we inspect its lock. A removal may now own it.
-    await assertNoReclamationBarrier(projectId);
-    if (!heldByWatcher || !watchLockRecordsWatcher(projectId)) {
-      throw new RetryRepairWatch("File watcher lock changed during repair registration");
-    }
-  }
+  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false });
   if (!lockAcquired) {
     logger.info("Another process is already watching this project, skipping", { projectPath: resolvedPath });
     onProgress?.(`Another process is already watching ${resolvedPath}, skipping`);
     return false;
   }
 
+  // Replaceable, not built once: the filter's rules are read off the tree —
+  // nested .gitignore files, and the markers a Python or conda environment is
+  // recognised by — and the tree changes under a watcher. It is rebuilt after
+  // each successful update, so the events that follow are judged by what the
+  // tree holds now; a marker appearing or vanishing is let through to schedule
+  // that update in the first place (see the event filter below).
+  let ig = createIgnoreFilter(resolvedPath);
+  const ignoreGlobs = buildIgnoreGlobs();
+
+  // While an update runs, `ig` is the state the tree had when it started, and
+  // an environment event arriving in that window cannot be judged against it.
+  // Remember every update request instead of starting a competing update: the
+  // index lock makes that competing call a no-op, and it could otherwise clear
+  // the environment event that requires reconciliation. Exactly one update is
+  // scheduled after the active one finishes (review finding).
+  let watcherActive = true;
+  let updateRunning = false;
+  let updateRequestedWhileRunning = false;
+
+  // Reset error count
+  watcherErrorCounts.set(resolvedPath, 0);
+
+  let extensionLanguageMap: Map<string, string> | null = null;
+
   try {
-    // A delayed automatic start may only watch an index that still exists.
-    if (requireExistingIndex) {
-      const info = await getCollectionInfo(collectionName(projectId));
-      if (!signal?.aborted && repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== projectId) {
-        throw new RetryRepairWatch("Waiting for the original repair checkout");
-      }
-      if (info === null || signal?.aborted) {
-        await releaseProjectLock(resolvedPath, "watch", projectId);
-        return false;
-      }
-    }
-    if (existing) {
-      // Keep the physical subscription and its event queue. The destination
-      // exists and its watch lock is held before the original lock is released.
-      const originalId = existing.projectId;
-      existing.useProjectId(projectId);
-      await releaseProjectLock(resolvedPath, "watch", originalId);
-      return true;
-    }
-    // An ordinary subscription adopts the repair guard when it takes over a failed index.
-    let repairId = repairProjectId;
-    // Replaceable, not built once: the filter's rules are read off the tree —
-    // nested .gitignore files, and the markers a Python or conda environment is
-    // recognised by — and the tree changes under a watcher. It is rebuilt after
-    // each successful or partially repaired update so the events that follow
-    // reflect the current rules. A marker appearing or vanishing schedules
-    // that update in the first place (see the event filter below).
-    let ig = createIgnoreFilter(resolvedPath);
-    const ignoreGlobs = buildIgnoreGlobs();
-
-    // While an update runs, `ig` is the state the tree had when it started, and
-    // an environment event arriving in that window cannot be judged against it.
-    // Remember every update request instead of starting a competing update: the
-    // index lock makes that competing call a no-op, and it could otherwise clear
-    // the environment event that requires reconciliation. Exactly one update is
-    // scheduled after the active one finishes (review finding).
-    let watcherActive = true;
-    let updateRunning = false;
-    let updateRequestedWhileRunning = false;
-
-    // Reset error count
-    watcherErrorCounts.set(resolvedPath, 0);
-
-    let extensionLanguageMap: Map<string, string> | null = null;
-
-    async function updateWatchedProject() {
-      if (repairId === undefined) {
-        // Keep normal branch discovery, but retry this event if removal temporarily blocks the update.
-        return updateProjectIndex(resolvedPath, onProgress, undefined, undefined, true);
-      }
-      const currentId = projectIdFromPath(resolvedPath);
-      if (currentId !== repairId) {
-        await startWatchingAutomatically(resolvedPath, onProgress, currentId);
-        return;
-      }
-      return updateProjectIndex(resolvedPath, onProgress, undefined, {
-        projectId: currentId,
-        allowCreate: false,
-        async assertCurrent() {
-          if (projectIdFromPath(resolvedPath) !== currentId) throw new Error("Project identity changed during the file watcher update.");
-        },
-      });
-    }
-
     const scheduleUpdate = () => {
       if (!watcherActive) return;
       if (updateRunning) {
@@ -424,13 +315,7 @@ async function attachWatcher(
             // Invalidate the code graph cache so it will be rebuilt
             invalidateGraphCache(resolvedPath);
 
-            const result = await updateWatchedProject();
-            if (!result) return;
-            if (result.skipped || result.retryAfterRemoval) {
-              // Finish the interrupted edit if this subscription survives the competing operation.
-              updateRequestedWhileRunning = true;
-              return;
-            }
+            const result = await updateProjectIndex(resolvedPath, onProgress);
             onProgress?.(
               `Auto-update: ${result.added} added, ${result.updated} updated, ${result.removed} removed`,
             );
@@ -442,22 +327,13 @@ async function attachWatcher(
 
             // Note: code graph rebuild is now handled inside updateProjectIndex itself
           } catch (err) {
-            // A partial repair still applied changes discovered under the current ignore rules.
-            const updateError = err instanceof Error ? err.message : String(err);
-            let message = updateError;
-            if (err instanceof PendingIndexRepairsError) {
-              try {
-                ig = createIgnoreFilter(resolvedPath);
-              } catch (filterError) {
-                const detail = filterError instanceof Error ? filterError.message : String(filterError);
-                message += `\nCould not refresh the file watcher ignore rules: ${detail}`;
-              }
-            }
+            // Graceful degradation: log but don't crash the watcher
+            const message = err instanceof Error ? err.message : String(err);
             logger.error("Watch auto-update failed", { projectPath: resolvedPath, error: message });
             onProgress?.(`Auto-update failed (will retry on next change): ${message}`);
 
             // If Qdrant is unreachable, do not spam retries; back off.
-            if (updateError.includes("ECONNREFUSED") || updateError.includes("fetch failed") || updateError.includes("Request Timeout")) {
+            if (message.includes("ECONNREFUSED") || message.includes("fetch failed") || message.includes("Request Timeout")) {
               logger.warn("Infrastructure appears down, pausing watcher updates for 30s", { projectPath: resolvedPath });
               await new Promise((resolve) => setTimeout(resolve, 30_000));
             }
@@ -512,22 +388,13 @@ async function attachWatcher(
         // crashing the process or silently dropping the batch. Guard the whole
         // body, mirroring the scheduleUpdate debounce ("log but don't crash").
         try {
-          if (repairId !== undefined && projectIdFromPath(resolvedPath) !== repairId) {
-            scheduleUpdate();
-            return;
-          }
           if (extensionLanguageMap === null) {
             try {
-              const filterDuringLookup = ig;
-              const collection = collectionName(repairId ?? projectIdFromPath(resolvedPath));
+              const collection = collectionName(projectIdFromPath(resolvedPath));
               const collectionInfo = await getCollectionInfo(collection);
               const storedProfile = collectionInfo === null
                 ? null
                 : await loadProjectEffectiveProfile(collection);
-              if (filterDuringLookup !== ig) {
-                scheduleUpdate();
-                return;
-              }
               extensionLanguageMap = profileExtensionLanguageMap(
                 resolveEffectiveIndexProfile(
                   "code",
@@ -619,45 +486,16 @@ async function attachWatcher(
       },
     );
 
-    const subscription = {
-      get projectId() { return repairId ?? projectId; },
-      get repairId() { return repairId; },
-      scheduleUpdate,
-      useProjectId(nextId: string) {
-        if (repairId === nextId) return;
-        const transferred = (repairId ?? projectId) !== nextId;
-        ig = createIgnoreFilter(resolvedPath);
-        repairId = nextId;
-        extensionLanguageMap = null;
-        if (transferred) scheduleUpdate();
-      },
+    const subscription: AsyncSubscription = {
       unsubscribe: async () => {
         // Invalidate this closure before awaiting the native unsubscribe. An
         // active update may finish during that await and must not schedule a
         // deferred reconciliation after the watcher has stopped.
         watcherActive = false;
-        const timer = debounceTimers.get(resolvedPath);
-        if (timer) {
-          clearTimeout(timer);
-          debounceTimers.delete(resolvedPath);
-        }
         await nativeSubscription.unsubscribe();
       },
     };
 
-    if (signal?.aborted) {
-      await subscription.unsubscribe();
-      await releaseProjectLock(resolvedPath, "watch", projectId);
-      return false;
-    }
-    try {
-      if (repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== projectId) {
-        throw new RetryRepairWatch("Checkout changed while the repair watcher was attaching");
-      }
-    } catch (error) {
-      await subscription.unsubscribe();
-      throw error;
-    }
     subscriptions.set(resolvedPath, subscription);
     externalWatchCache.delete(resolvedPath);
     onProgress?.(`Started watching ${resolvedPath}`);
@@ -665,71 +503,12 @@ async function attachWatcher(
     return true;
   } catch (err) {
     // Release lock if subscription failed
-    await releaseProjectLock(resolvedPath, "watch", projectId);
-    if (err instanceof RetryRepairWatch) throw err;
+    await releaseProjectLock(resolvedPath, "watch");
     const message = err instanceof Error ? err.message : String(err);
     logger.error("Failed to start file watcher", { projectPath: resolvedPath, error: message });
     onProgress?.(`Failed to start watching ${resolvedPath}: ${message}`);
-    if (requireExistingIndex) throw err;
     return false;
   }
-}
-
-/** Start a repair watcher, queuing behind removal or a superseded registration when necessary. */
-function startRepairWatch(projectPath: string, projectId: string, onProgress?: (message: string) => void): Promise<boolean> {
-  const resolved = path.resolve(projectPath);
-  if (watcherStops.has(resolved) || watcherStops.has(allWatchers)) return Promise.resolve(false);
-  const previous = repairWatchStarts.get(resolved);
-  if (previous?.projectId === projectId && !previous.controller.signal.aborted) return previous.first;
-  // An old report must not replace a newer checkout's pending start. If this is the
-  // first report, keep its identity so the deferred attempt can resume on return.
-  if (previous && projectIdFromPath(resolved) !== projectId) return Promise.resolve(false);
-  previous?.controller.abort();
-  const controller = new AbortController();
-  const { signal } = controller;
-  const attempt = () => startWatching(resolved, onProgress, true, projectId, signal);
-  const catchUp = (started: boolean) => {
-    const subscription = subscriptions.get(resolved);
-    if (started && !signal.aborted && subscription?.projectId === projectId) subscription.scheduleUpdate();
-  };
-  // A cancelled native registration can still hold its watch lock. Chain the
-  // actual attempt while reporting a queued replacement to its caller immediately.
-  const initial = (previous?.done ?? Promise.resolve()).then(attempt);
-  const first = previous ? Promise.resolve(false) : initial.catch((error: unknown) => {
-    if (shouldRetryRepairWatch(error)) return false;
-    throw error;
-  });
-  const finishRegistration = async () => {
-    try {
-      const started = await initial;
-      if (previous) catchUp(started);
-      return;
-    } catch (error) {
-      if (!shouldRetryRepairWatch(error)) {
-        if (previous) throw error; // A queued caller has already returned.
-        return; // The immediate caller receives its initial error.
-      }
-    }
-    while (!signal.aborted) {
-      await delay(DEBOUNCE_MS, undefined, { signal, ref: false });
-      if (getWatcherMode() !== "auto" || signal.aborted) return;
-      try {
-        catchUp(await attempt());
-        return;
-      } catch (error) {
-        if (!shouldRetryRepairWatch(error)) throw error;
-      }
-    }
-  };
-  const done = finishRegistration().catch((error: unknown) => {
-    if (!signal.aborted) logger.error("Deferred repair watcher could not start", {
-      projectPath: resolved, error: error instanceof Error ? error.message : String(error),
-    });
-  }).finally(() => {
-    if (repairWatchStarts.get(resolved)?.controller === controller) repairWatchStarts.delete(resolved);
-  });
-  repairWatchStarts.set(resolved, { projectId, controller, first, done });
-  return first;
 }
 
 /**
@@ -740,93 +519,47 @@ function startRepairWatch(projectPath: string, projectId: string, onProgress?: (
 export async function startWatchingAutomatically(
   projectPath: string,
   onProgress?: (message: string) => void,
-  repairProjectId?: string,
 ): Promise<boolean> {
   if (getWatcherMode() !== "auto") return false;
-  if (repairProjectId !== undefined) return startRepairWatch(projectPath, repairProjectId, onProgress);
-  return startWatching(projectPath, onProgress, true);
+  return startWatching(projectPath, onProgress);
 }
 
-/** Keep automatic refresh available when only individual file repairs are pending. */
-export async function withRepairWatcher<T>(projectPath: string, indexing: Promise<T>): Promise<T> {
-  try {
-    return await indexing;
-  } catch (error) {
-    if (error instanceof PendingIndexRepairsError) {
-      try {
-        await startWatchingAutomatically(projectPath, undefined, error.projectId);
-      } catch (watchError) {
-        const detail = watchError instanceof Error ? watchError.message : String(watchError);
-        throw new AggregateError([error, watchError], `${error.message}\nCould not start the file watcher: ${detail}`);
-      }
-    }
-    throw error;
-  }
-}
+/** Stop watching a project directory */
+export async function stopWatching(projectPath: string): Promise<void> {
+  const resolvedPath = path.resolve(projectPath);
+  const subscription = subscriptions.get(resolvedPath);
 
-/** Publish the stop before draining work, so concurrent stops wait for the same cleanup. */
-function runWatcherStop(key: string | typeof allWatchers, stop: () => Promise<void>): Promise<void> {
-  const running = watcherStops.get(key);
-  if (running) return running;
-  const done = Promise.resolve().then(stop).finally(() => { watcherStops.delete(key); });
-  watcherStops.set(key, done);
-  return done;
-}
-
-/** Stop only the requested index during removal. An explicit stop also cancels every queued repair at the path. */
-async function detachWatcher(resolvedPath: string, removalProjectId?: string): Promise<boolean> {
-  const pending = repairWatchStarts.get(resolvedPath);
-  if (pending && (removalProjectId === undefined || pending.projectId === removalProjectId)) {
-    pending.controller.abort();
-    await pending.done;
-  }
-  return runNativeOperation(resolvedPath, async () => {
-    const subscription = subscriptions.get(resolvedPath);
-    if (!subscription || !isWatching(resolvedPath, removalProjectId)) return false;
+  if (subscription) {
     await subscription.unsubscribe();
     subscriptions.delete(resolvedPath);
     watcherErrorCounts.delete(resolvedPath);
-    await releaseProjectLock(resolvedPath, "watch", subscription.projectId);
+
+    const timer = debounceTimers.get(resolvedPath);
+    if (timer) {
+      clearTimeout(timer);
+      debounceTimers.delete(resolvedPath);
+    }
+
+    await releaseProjectLock(resolvedPath, "watch");
     logger.info("File watcher stopped", { projectPath: resolvedPath });
-    return true;
-  });
+  }
 }
 
-/** Remove a live subscription for this index without cancelling pending work for another checkout. */
-export function stopWatcherForRemoval(projectPath: string, projectId: string): Promise<boolean> {
-  return detachWatcher(path.resolve(projectPath), projectId);
+/** Stop all active watchers */
+export async function stopAllWatchers(): Promise<void> {
+  for (const [projectPath] of subscriptions) {
+    await stopWatching(projectPath);
+  }
 }
 
-/** An explicit stop is path-wide and waits for all attaching or queued work. */
-export function stopWatching(projectPath: string): Promise<void> {
-  const resolvedPath = path.resolve(projectPath);
-  return runWatcherStop(resolvedPath, async () => { await detachWatcher(resolvedPath); });
-}
-
-/** Stop all active watchers and pending repair registrations. */
-export function stopAllWatchers(): Promise<void> {
-  return runWatcherStop(allWatchers, async () => {
-    const paths = new Set([...subscriptions.keys(), ...repairWatchStarts.keys(), ...nativeOperations.keys()]);
-    const results = await Promise.allSettled([...paths].map(stopWatching));
-    const failures = results.filter(result => result.status === "rejected");
-    if (failures.length === 1) throw failures[0].reason;
-    if (failures.length > 1) throw new AggregateError(failures.map(result => result.reason), "Failed to stop file watchers");
-  });
-}
-
-/** For removal, an ordinary watcher can write the current checkout, while a repair watcher owns only its target. */
-export function isWatching(projectPath: string, removalProjectId?: string): boolean {
-  const subscription = subscriptions.get(path.resolve(projectPath));
-  return !!subscription && (removalProjectId === undefined || subscription.repairId === undefined || subscription.repairId === removalProjectId);
+/** Check if a specific project is being watched */
+export function isWatching(projectPath: string): boolean {
+  return subscriptions.has(path.resolve(projectPath));
 }
 
 /** Get list of currently watched project paths */
-export function getWatchedProjects(projectId?: string): string[] {
-  const paths: string[] = [];
-  for (const [projectPath, subscription] of subscriptions) {
-    if (projectId === undefined || subscription.projectId === projectId) paths.push(projectPath);
-  }
-  return paths;
+export function getWatchedProjects(): string[] {
+  return Array.from(subscriptions.keys());
 }
 
 /**
@@ -900,7 +633,7 @@ export function ensureWatcherStarted(projectPath: string): void {
       if (subscriptions.has(resolvedPath)) return;
       if (isIndexingInProgress(resolvedPath)) return;
 
-      const started = await startWatchingAutomatically(resolvedPath);
+      const started = await startWatching(resolvedPath);
       if (started) {
         logger.info("Auto-started file watcher on tool use", { projectPath: resolvedPath });
       } else if (!subscriptions.has(resolvedPath)) {

@@ -56,7 +56,6 @@ vi.mock("../../src/services/lock.js", () => ({
 }));
 
 vi.mock("../../src/services/watcher.js", () => ({
-  withRepairWatcher: <T>(_path: string, indexing: Promise<T>) => indexing,
   isWatching: vi.fn().mockReturnValue(false),
   startWatchingAutomatically: vi.fn().mockResolvedValue(true),
   stopAllWatchers: vi.fn().mockResolvedValue(undefined),
@@ -277,21 +276,6 @@ describe("autoResumeIndexedProjects", () => {
         }),
       );
     });
-  });
-
-  it("keeps a completed startup recovery distinct from a watcher startup failure", async () => {
-    mockListCollections.mockResolvedValue([collectionName(projectIdFromPath(TEST_PROJECT))]);
-    mockGetPersistedStatus.mockResolvedValue("in-progress");
-    mockGetLockHolderPid.mockResolvedValue(null);
-    mockIsWatching.mockReturnValue(false);
-    mockIndexProject.mockResolvedValue({ filesIndexed: 1, chunksCreated: 1, cancelled: false });
-    mockStartWatchingAutomatically.mockRejectedValueOnce(new Error("watch index lookup unavailable"));
-    await autoResumeIndexedProjects(TEST_PROJECT);
-    await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith(
-      "Auto-resume: index recovery completed but file watcher startup failed",
-      expect.objectContaining({ error: "watch index lookup unavailable" }),
-    ));
-    expect(logger.warn).not.toHaveBeenCalledWith("Auto-resume: incomplete index recovery failed (non-fatal)", expect.anything());
   });
 
   it("starts watcher after successful incomplete index recovery", async () => {

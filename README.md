@@ -1221,7 +1221,7 @@ Once connected, the following tools are available to your AI assistant:
 | `codebase_index` | Start indexing a codebase in the background (poll `codebase_status` for progress) |
 | `codebase_stop` | Gracefully stop an in-progress indexing operation (current batch finishes and checkpoints; resume with `codebase_index`) |
 | `codebase_update` | Incremental update — only re-indexes changed files |
-| `codebase_remove` | Remove a project's index after stopping its watcher and draining active work. A retry can supply `expectedProjectId` to protect against a checkout or configuration change. |
+| `codebase_remove` | Remove a project's index (safely stops watcher, cancels in-flight indexing/update, waits for graph build) |
 | `codebase_prune` | Inventory every stored project identity with its collections and metadata; delete one only by exact identity, fresh confirmation token and shared-store acknowledgement (see [Reclaiming stored identities](#reclaiming-stored-identities)) |
 | `codebase_watch` | Start/stop file watching — on start, catches up missed changes then watches for future ones |
 

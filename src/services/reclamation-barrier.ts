@@ -56,17 +56,10 @@ export interface ReclamationBarrier {
 }
 
 /** Take the barrier for an identity, or null when a writer holds any lock it needs; partial acquisition is undone. */
-export async function acquireReclamationBarrier(
-  projectId: string,
-  drainWriters?: (operation: "index" | "watch") => Promise<boolean>,
-  awaitExistingGraph?: () => Promise<void>,
-): Promise<ReclamationBarrier | null> {
+export async function acquireReclamationBarrier(projectId: string): Promise<ReclamationBarrier | null> {
   if (heldBarriers.has(projectId)) return null;
 
-  // Explicit removal reserves the non-drainable locks before stopping a native watcher or signalling another process.
-  const operations = awaitExistingGraph
-    ? [BARRIER_OPERATION, "graph", "context", "index", "watch"]
-    : [BARRIER_OPERATION, ...WRITER_OPERATIONS];
+  const operations = [BARRIER_OPERATION, ...WRITER_OPERATIONS];
   // Flagged before any lock is taken, so a writer in this process is refused throughout the acquisition.
   heldBarriers.add(projectId);
 
@@ -80,20 +73,6 @@ export async function acquireReclamationBarrier(
   };
 
   for (const operation of operations) {
-    try {
-      if (operation === "graph" && awaitExistingGraph) await awaitExistingGraph();
-      if (drainWriters && (operation === "index" || (operation === "watch" && awaitExistingGraph))) {
-        if (compromised) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
-        if (!await drainWriters(operation)) {
-          await undo();
-          return null;
-        }
-        if (compromised) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
-      }
-    } catch (error) {
-      await undo();
-      throw error;
-    }
     let ok = false;
     try {
       // Non-reentrant: a lock this process already holds belongs to a live writer, never to the barrier.
@@ -106,7 +85,6 @@ export async function acquireReclamationBarrier(
         },
         projectId,
         false,
-        "reclamation",
       );
     } catch (err) {
       logger.warn("Reclamation barrier lock acquisition threw", {

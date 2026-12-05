@@ -219,16 +219,12 @@ export function isAlreadyExistsError(err: unknown): boolean {
   return status === 409 || /already exists/i.test(message);
 }
 
-/** Only a Qdrant HTTP 404 proves a guarded deletion target is already absent. */
-export function isQdrant404(error: unknown): boolean {
-  const response = error as { status?: number; statusCode?: number } | null;
-  return (response?.status ?? response?.statusCode) === 404;
-}
-
 /** True when a Qdrant resource is absent rather than temporarily unavailable. */
 function isNotFoundError(err: unknown): boolean {
+  const status =
+    (err as { status?: number })?.status ?? (err as { statusCode?: number })?.statusCode;
   const message = err instanceof Error ? err.message : String(err);
-  return isQdrant404(err) || /not found|doesn't exist/i.test(message);
+  return status === 404 || /not found|doesn't exist/i.test(message);
 }
 
 /**
@@ -266,15 +262,14 @@ export async function ensurePayloadIndex(collName: string, fieldName: string): P
 }
 
 /** Delete a collection */
-export async function deleteCollection(name: string, beforeDelete?: () => void): Promise<void> {
+export async function deleteCollection(name: string): Promise<void> {
   const qdrant = getClient();
-  beforeDelete?.();
   try {
     logger.warn("Deleting Qdrant collection", { collection: name });
     await qdrant.deleteCollection(name);
     logger.info("Deleted Qdrant collection", { collection: name });
   } catch (err) {
-    if (beforeDelete && !isQdrant404(err)) throw err;
+    // collection may not exist
     logger.info("deleteCollection: collection may not exist (ignored)", {
       collection: name,
       error: err instanceof Error ? err.message : String(err),
@@ -669,7 +664,8 @@ export async function removeProjectReclamationEntry(
  * scales with the stored data rather than with the number of points.
  */
 async function* scrollPointPages(
-  collName: string, fields: string[] | false, label: string, pageSize: number, relativePath?: string, canContinue?: () => boolean,
+  collName: string, fields: string[] | false, label: string, pageSize: number, purpose: "list" | "repair",
+  relativePath?: string, canContinue?: () => boolean,
 ) {
   const qdrant = getClient();
   let offset: string | number | Record<string, unknown> | undefined | null;
@@ -695,10 +691,15 @@ async function* scrollPointPages(
     );
     if (!page || (canContinue && !canContinue())) return;
     const next = page.next_page_offset;
-    if (next !== undefined && next !== null && JSON.stringify(next) === JSON.stringify(offset)) {
+    const stalled = next !== undefined && next !== null && JSON.stringify(next) === JSON.stringify(offset);
+    if (stalled && purpose === "repair") {
       throw new Error(`${label}: cursor did not advance during scroll of ${collName}`);
     }
     yield page.points;
+    if (stalled) {
+      logger.warn(`${label}: cursor did not advance, stopping`, { collName });
+      return;
+    }
     offset = next;
   } while (offset !== undefined && offset !== null);
 }
@@ -710,7 +711,7 @@ async function scrollPayloadFields(
   pageSize: number,
   visit: (payload: Record<string, unknown> | null | undefined) => void,
 ): Promise<void> {
-  for await (const points of scrollPointPages(collName, fields, label, pageSize)) {
+  for await (const points of scrollPointPages(collName, fields, label, pageSize, "list")) {
     for (const point of points) visit(point.payload);
   }
 }
@@ -967,7 +968,7 @@ async function removeFilePoints(
 
 /** A deferred removal can lose its response after Qdrant has already applied it. */
 export async function hasFileChunks(collection: string, relativePath: string, canContinue: () => boolean): Promise<boolean> {
-  for await (const points of scrollPointPages(collection, false, "Check remaining file chunks", 1, relativePath, canContinue)) {
+  for await (const points of scrollPointPages(collection, false, "Check remaining file chunks", 1, "repair", relativePath, canContinue)) {
     return points.length > 0;
   }
   return false;
@@ -980,7 +981,7 @@ export async function pruneSupersededFileChunks(
 ): Promise<boolean> {
   if (!canDelete()) return false;
   if (currentIds.size === 0) return removeFilePoints(collection, relativePath, true, canDelete, verifySource);
-  for await (const points of scrollPointPages(collection, false, "List stored file chunk IDs", 1000, relativePath, canDelete)) {
+  for await (const points of scrollPointPages(collection, false, "List stored file chunk IDs", 1000, "repair", relativePath, canDelete)) {
     if (!canDelete()) return false;
     const ids = points.map(point => point.id).filter(id => !currentIds.has(String(id)));
     if (ids.length && !await removeFilePoints(collection, relativePath, true, canDelete, verifySource, ids)) return false;
@@ -1368,7 +1369,7 @@ export async function listIndexedFilePaths(
 ): Promise<Set<string>> {
   const paths = new Set<string>();
   const fields = visitChunkHash ? ["relativePath", "contentHash"] : ["relativePath"];
-  for await (const points of scrollPointPages(collName, fields, `listIndexedFilePaths(${collName})`, pageSize)) {
+  for await (const points of scrollPointPages(collName, fields, `listIndexedFilePaths(${collName})`, pageSize, visitChunkHash ? "repair" : "list")) {
     for (const point of points) {
       const relativePath = point.payload?.relativePath;
       if (typeof relativePath === "string") {
@@ -1804,20 +1805,9 @@ export async function loadIndexingStatus(collName: string, layouts?: Map<string,
   );
 }
 
-/** A guarded delete needs no metadata setup and must finish before removal reports success. */
-async function deleteGuardedMetadataPoint(name: string, beforeDelete: () => void): Promise<void> {
-  beforeDelete();
-  try {
-    await getClient().delete(METADATA_COLLECTION, { points: [metadataPointId(name)], wait: true });
-  } catch (error) {
-    if (!isQdrant404(error)) throw error;
-  }
-}
-
 /** Delete project metadata.
- * Unguarded callers retain best-effort deletion. */
-export async function deleteProjectMetadata(collName: string, beforeDelete?: () => void): Promise<void> {
-  if (beforeDelete) return deleteGuardedMetadataPoint(collName, beforeDelete);
+ * Errors are logged but not propagated (best-effort deletion). */
+export async function deleteProjectMetadata(collName: string): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
@@ -1995,9 +1985,8 @@ export async function loadGraphInputs(graphCollName: string): Promise<GraphInput
 }
 
 /** Delete graph data from metadata.
- * Unguarded callers retain best-effort deletion. */
-export async function deleteGraphData(graphCollName: string, beforeDelete?: () => void): Promise<void> {
-  if (beforeDelete) return deleteGuardedMetadataPoint(graphCollName, beforeDelete);
+ * Errors are logged but not propagated (best-effort deletion). */
+export async function deleteGraphData(graphCollName: string): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
@@ -2126,9 +2115,8 @@ export async function getContextMetadata(contextCollName: string): Promise<{
 }
 
 /** Delete context artifact metadata.
- * Unguarded callers retain best-effort deletion. */
-export async function deleteContextMetadata(contextCollName: string, beforeDelete?: () => void): Promise<void> {
-  if (beforeDelete) return deleteGuardedMetadataPoint(contextCollName, beforeDelete);
+ * Errors are logged but not propagated (best-effort deletion). */
+export async function deleteContextMetadata(contextCollName: string): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();

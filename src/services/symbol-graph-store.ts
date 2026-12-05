@@ -34,7 +34,7 @@ import type {
   SymbolRef,
 } from "../types.js";
 import { logger } from "./logger.js";
-import { getClient, isAlreadyExistsError, isQdrant404 } from "./qdrant.js";
+import { getClient, isAlreadyExistsError } from "./qdrant.js";
 
 /** True when the error's cause chain holds a closed-socket error from undici or Node. */
 function isClosedSocketError(err: unknown): boolean {
@@ -75,15 +75,12 @@ type SymbolStoreClient = Pick<
  * same end state; a repeated `createCollection` answers "already exists", and
  * its caller must accept that reply.
  */
-function storeClient(beforeDeleteCollection?: () => void): SymbolStoreClient {
+function storeClient(): SymbolStoreClient {
   const qdrant = getClient();
   return {
     getCollections: (...args) => retryOnClosedSocket("getCollections", () => qdrant.getCollections(...args)),
     createCollection: (...args) => retryOnClosedSocket("createCollection", () => qdrant.createCollection(...args)),
-    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => {
-      beforeDeleteCollection?.();
-      return qdrant.deleteCollection(...args);
-    }),
+    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => qdrant.deleteCollection(...args)),
     upsert: (...args) => retryOnClosedSocket("upsert", () => qdrant.upsert(...args)),
     retrieve: (...args) => retryOnClosedSocket("retrieve", () => qdrant.retrieve(...args)),
     delete: (...args) => retryOnClosedSocket("delete", () => qdrant.delete(...args)),
@@ -1346,9 +1343,9 @@ export async function cleanStaleGenerations(
 
 // ── Bulk delete ──────────────────────────────────────────────────────────
 
-/** Delete symbol-graph collections. Unguarded graph removal remains best effort. */
-export async function deleteSymbolGraphData(projectId: string, beforeDelete?: () => void): Promise<void> {
-  const qdrant = storeClient(beforeDelete);
+/** Delete all symbol-graph data for a project (best-effort). */
+export async function deleteSymbolGraphData(projectId: string): Promise<void> {
+  const qdrant = storeClient();
   const names = [
     symgraphMetaCollectionName(projectId),
     symgraphFileCollectionName(projectId),
@@ -1361,11 +1358,6 @@ export async function deleteSymbolGraphData(projectId: string, beforeDelete?: ()
         await qdrant.deleteCollection(name);
         collectionsReady.delete(name);
       } catch (err) {
-        if (beforeDelete) {
-          if (!isQdrant404(err)) throw err;
-          collectionsReady.delete(name);
-          continue;
-        }
         logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
           name,
           error: err instanceof Error ? err.message : String(err),

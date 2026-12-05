@@ -278,6 +278,13 @@ describe("chunk hash reconciliation scroll", () => {
     const { listIndexedFilePaths } = await import("../../src/services/qdrant.js");
     await expect(listIndexedFilePaths("codebase_fixture", 2, vi.fn())).rejects.toThrow("cursor did not advance");
   });
+
+  it("preserves the paths already seen by a read-only listing if its cursor stalls", async () => {
+    metadataPoints = [{ id: 1, payload: { relativePath: "known.ts" } }];
+    stallCursor = true;
+    const { listIndexedFilePaths } = await import("../../src/services/qdrant.js");
+    expect(await listIndexedFilePaths("codebase_fixture", 2)).toEqual(new Set(["known.ts"]));
+  });
 });
 
 describe("project reclamation inventory", () => {
