@@ -5,7 +5,14 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const { deletePoints, deleteCollection, getCollections, scroll } = vi.hoisted(() => ({ scroll: vi.fn(), deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn() }));
 
 vi.mock("@qdrant/js-client-rest", () => ({
-  QdrantClient: class { scroll = scroll; delete = deletePoints; deleteCollection = deleteCollection; getCollections = getCollections; },
+  QdrantClient: class {
+    scroll = scroll;
+    delete = deletePoints;
+    deleteCollection = deleteCollection;
+    getCollections = getCollections;
+    async getCollection() { return { config: {} }; }
+    async setPayload() { return { status: "completed" }; }
+  },
 }));
 vi.mock("../../src/services/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { QdrantClient } from "@qdrant/js-client-rest";
@@ -940,6 +940,8 @@ export async function upsertPreEmbeddedChunks(
   }
 }
 
+const PRUNE_TOKEN_FIELD = "socraticodePruneToken";
+
 /** Delete a file's chunks, optionally waiting for application before reporting freshness.
  * A guarded call returns false if ownership is withdrawn before a request or retry. */
 export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion?: boolean): Promise<undefined>;
@@ -962,19 +964,30 @@ async function removeFilePoints(
   const verify = verifySource && (async () => {
     if (!canDelete || canDelete()) await verifySource();
   });
-  const deleted = await withRetry(async () => {
+  const must = [{ key: "relativePath", match: { value: relativePath } }, ...(ids ? [{ has_id: ids }] : [])];
+  const request = (label: string, write: () => Promise<unknown>) => withRetry(async () => {
     if (canDelete && !canDelete()) return false;
     try {
-      await qdrant.delete(collectionName, {
-        ...(waitForCompletion ? { wait: true } : {}),
-        filter: { must: [{ key: "relativePath", match: { value: relativePath } }, ...(ids ? [{ has_id: ids }] : [])] },
-      });
+      await write();
     } catch (error) {
       if (canDelete && !canDelete()) return false;
       throw error;
     }
     return true;
-  }, "Qdrant delete chunks", MAX_RETRIES, verify);
+  }, label, MAX_RETRIES, verify);
+  // A later writer may reuse an obsolete ID, even with identical content.
+  // Upserting the point replaces its payload and revokes this cleanup request.
+  const token = ids && randomUUID();
+  if (token) {
+    const marked = await request("Mark obsolete file chunks", () => qdrant.setPayload(collectionName, {
+      wait: true, filter: { must }, payload: { [PRUNE_TOKEN_FIELD]: token },
+    }));
+    if (!marked) return false;
+  }
+  const deleted = await request("Qdrant delete chunks", () => qdrant.delete(collectionName, {
+    ...(waitForCompletion ? { wait: true } : {}),
+    filter: { must: token ? [...must, { key: PRUNE_TOKEN_FIELD, match: { value: token } }] : must },
+  }));
   if (deleted && verify) await verify();
   return deleted;
 }
@@ -993,12 +1006,25 @@ export async function pruneSupersededFileChunks(
   canDelete: () => boolean, verifySource: () => Promise<void>,
 ): Promise<boolean> {
   if (!canDelete()) return false;
-  if (currentIds.size === 0) return removeFilePoints(collection, relativePath, true, canDelete, verifySource);
+  await verifySource();
+  let checkedFilter = false;
   for await (const points of scrollPointPages(collection, false, "List stored file chunk IDs", 1000, "repair", relativePath, canDelete)) {
     if (!canDelete()) return false;
     const ids = points.map(point => point.id).filter(id => !currentIds.has(String(id)));
-    if (ids.length && !await removeFilePoints(collection, relativePath, true, canDelete, verifySource, ids)) return false;
+    if (ids.length === 0) continue;
+    if (!checkedFilter) {
+      const info = await withRetry(() => getClient().getCollection(collection), "Inspect repair filter configuration");
+      const strict = info.config.strict_mode_config;
+      if (!canDelete()) return false;
+      if (strict?.enabled && strict.unindexed_filtering_update === false && !info.payload_schema?.[PRUNE_TOKEN_FIELD]) {
+        await createPayloadIndexIfMissing(collection, PRUNE_TOKEN_FIELD);
+      }
+      checkedFilter = true;
+    }
+    if (!await removeFilePoints(collection, relativePath, true, canDelete, verifySource, ids)) return false;
   }
+  if (!canDelete()) return false;
+  await verifySource();
   return canDelete();
 }
 

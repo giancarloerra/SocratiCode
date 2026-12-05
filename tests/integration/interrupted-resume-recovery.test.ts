@@ -20,7 +20,7 @@
  */
 
 import { execFileSync } from "node:child_process";
-import { renameSync, unlinkSync } from "node:fs";
+import { renameSync, unlinkSync, writeFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -146,6 +146,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
 
   beforeEach(async () => {
     process.env = { ...originalEnv, EMBEDDING_DIMENSIONS: String(DIMENSIONS) };
+    delete process.env.SOCRATICODE_PROJECT_ID;
     root = await fsp.mkdtemp(path.join(os.tmpdir(), "socraticode-interrupted-"));
   });
 
@@ -1053,7 +1054,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         ...profile, indexFormatVersion: 1, maxChunkChars: 16,
       });
       // The old truncating profile sees only spaces. The new profile retains the text.
-      await writeFiles(project, { "indented.txt": " ".repeat(32) + "visible text" });
+      await writeFiles(project, { "indented.txt": `${" ".repeat(32)}visible text` });
       await updateProjectIndex(project);
       expect(await listIndexedFilePaths(collection)).toEqual(new Set(["keep.txt"]));
       expect((await loadProjectHashes(collection))?.has("indented.txt")).toBe(true);
@@ -1068,7 +1069,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
   it("leaves a healthy HEEx file alone when template regions share a stored point ID", async () => {
     const project = path.join(root, "same-line-regions");
     const file = "view.heex";
-    const source = "<section>one</section><section>\n" + Array.from({ length: 125 }, (_, i) => `<p>${i}</p>`).join("\n") + "\n</section>";
+    const lines = Array.from({ length: 125 }, (_, i) => `<p>${i}</p>`).join("\n");
+    const source = `<section>one</section><section>\n${lines}\n</section>`;
     const { ensureElixirTemplateParsers } = await import("../../src/services/elixir-templates.js");
     expect(await ensureElixirTemplateParsers()).toBe(true);
     const chunks = chunkFileContent(path.join(project, file), file, source);
@@ -1084,18 +1086,20 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each(["branch", "directory"] as const)("preserves the selected index if the %s changes during its audit", async change => {
-    process.env.SOCRATICODE_BRANCH_AWARE = String(change === "branch");
+  it.each(["branch", "colliding branch", "directory"] as const)("preserves the selected index if the %s changes during its audit", async change => {
+    process.env.SOCRATICODE_BRANCH_AWARE = String(change !== "directory");
     const project = path.join(root, "selected-branch");
     const original = path.join(root, "original-directory");
+    const firstBranch = change === "colliding branch" ? "topic/one" : "main";
+    const nextBranch = change === "colliding branch" ? "topic_one" : "other";
     await writeFiles(project, { "main.txt": "only on main", "both.txt": "both branches" });
-    git(project, "init", "-b", "main");
+    git(project, "init", "-b", firstBranch);
     git(project, "add", ".");
     git(project, "commit", "-m", "Initial files");
-    git(project, "checkout", "-b", "other");
+    git(project, "checkout", "-b", nextBranch);
     git(project, "rm", "main.txt");
     git(project, "commit", "-m", "Remove main file on other branch");
-    git(project, "checkout", "main");
+    git(project, "checkout", firstBranch);
     const collection = collectionName(projectIdFromPath(project));
     try {
       await indexProject(project);
@@ -1111,8 +1115,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         const result = await scroll(name, request);
         if (name === collection && !switched) {
           switched = true;
-          if (change === "branch") {
-            git(project, "checkout", "other");
+          if (change !== "directory") {
+            git(project, "checkout", nextBranch);
           } else {
             await fsp.rename(project, original);
             await writeFiles(project, { "both.txt": "replacement directory" });
@@ -1132,7 +1136,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         await fsp.rename(project, path.join(root, "replacement-directory"));
         await fsp.rename(original, project);
       } else {
-        git(project, "checkout", "main");
+        git(project, "checkout", firstBranch);
       }
       await cleanupTestCollections(project);
     }
@@ -1167,6 +1171,144 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it("keeps a point rewritten by a successor before a previously submitted repair delete is applied", async () => {
+    const project = path.join(root, "late-repair-delete");
+    const { collection, points, current } = await seedMixedFile(project, "short replacement");
+    const old = (await points("changed.txt")).find(point => !current.some(p => p.id === point.id));
+    if (!old?.vector) throw new Error("Expected an obsolete point");
+    const restored = { id: old.id, vector: old.vector, payload: old.payload };
+    const client = getClient();
+    const remove = client.delete.bind(client);
+    let owned = true;
+    const delayed = vi.spyOn(client, "delete").mockImplementationOnce(async (name, request) => {
+      // The successor restores the earlier revision, including the same ID, hash and text.
+      owned = false;
+      await client.upsert(name, { wait: true, points: [restored] });
+      return remove(name, request);
+    });
+    try {
+      const { pruneSupersededFileChunks } = await import("../../src/services/qdrant.js");
+      expect(await pruneSupersededFileChunks(collection, "changed.txt", new Set(current.map(p => String(p.id))), () => owned, async () => {})).toBe(false);
+      expect((await points("changed.txt")).find(p => p.id === old.id)).toEqual(old);
+    } finally {
+      delayed.mockRestore();
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("repairs an existing collection that requires indexed filters for updates", async () => {
+    const project = path.join(root, "strict-repair");
+    const { collection, points, current } = await seedMixedFile(project, "current file");
+    const client = getClient();
+    try {
+      await client.updateCollection(collection, { strict_mode_config: { enabled: true, unindexed_filtering_update: false } });
+      expect((await client.getCollection(collection)).payload_schema?.socraticodePruneToken).toBeUndefined();
+      await updateProjectIndex(project);
+      expect(await points("changed.txt")).toEqual(current);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("keeps the original points when an empty repair gains content before pruning", async () => {
+    const project = path.join(root, "empty-repair-changed");
+    const { collection, points } = await seedMixedFile(project, "");
+    const before = await points("changed.txt");
+    const db = await import("../../src/services/qdrant.js");
+    const prune = db.pruneSupersededFileChunks;
+    const intercepted = vi.spyOn(db, "pruneSupersededFileChunks").mockImplementationOnce(async (...args) => {
+      await fsp.writeFile(path.join(project, "changed.txt"), "restored before pruning");
+      return prune(...args);
+    });
+    try {
+      await expect(updateProjectIndex(project)).rejects.toThrow(/changed during repair/);
+      expect(await points("changed.txt")).toEqual(before);
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await updateProjectIndex(project);
+      expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent("restored before pruning"));
+    } finally {
+      intercepted.mockRestore();
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("rechecks an absent file after confirming the identity of its root", async () => {
+    const project = path.join(root, "late-restore");
+    const file = path.join(project, "tracked.txt");
+    await writeFiles(project, { "tracked.txt": "restored" });
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await indexProject(project);
+      await fsp.unlink(file);
+      const config = await import("../../src/config.js");
+      const lookup = config.projectIdFromPath;
+      let checks = 0;
+      const identity = vi.spyOn(config, "projectIdFromPath").mockImplementation((dir, branch) => {
+        const result = lookup(dir, branch);
+        if (dir === project && getIndexingProgress(project)?.phase === "removing deleted files" && ++checks === 2) {
+          writeFileSync(file, "restored");
+        }
+        return result;
+      });
+      try {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/indexable again/);
+        expect(await listIndexedFilePaths(collection)).toContain("tracked.txt");
+      } finally {
+        identity.mockRestore();
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("binds the final extensionless read to the file whose points would be deleted", async () => {
+    const project = path.join(root, "extensionless-parent");
+    const live = path.join(project, "tasks");
+    const saved = path.join(root, "saved-tasks");
+    const other = path.join(root, "plain-tasks");
+    const file = path.join(live, "run-task");
+    await writeFiles(live, { "run-task": "#!/usr/bin/env bash\necho ready\n" });
+    await writeFiles(other, { "run-task": "plain text" });
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await indexProject(project);
+      await fsp.rename(live, saved);
+      const open = fsp.open.bind(fsp);
+      let restored = false;
+      let switched = false;
+      const probe = vi.spyOn(fsp, "open").mockImplementation(async (candidate, ...args) => {
+        if (candidate !== file || !restored || switched) return open(candidate, ...args);
+        switched = true;
+        renameSync(live, saved);
+        renameSync(other, live);
+        try {
+          return await open(candidate, ...args);
+        } finally {
+          renameSync(live, other);
+          renameSync(saved, live);
+        }
+      });
+      try {
+        await expect(updateProjectIndex(project, msg => {
+          if (!restored && /^Found \d+ indexable files/.test(msg)) {
+            renameSync(saved, live);
+            restored = true;
+          }
+        })).rejects.toThrow(/eligibility check|indexable again/);
+        expect(switched).toBe(true);
+        expect(await listIndexedFilePaths(collection)).toContain("tasks/run-task");
+      } finally {
+        probe.mockRestore();
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("uses distinct storage identities for separate test directories", () => {
+    expect(projectIdFromPath(path.join(root, "first"))).not.toBe(projectIdFromPath(path.join(root, "second")));
+  });
+
   it("keeps a Git target's stored file if the checkout changes during the final extensionless probe", async () => {
     const project = path.join(root, "extensionless-checkout");
     const file = path.join(project, "run-task");
@@ -1184,11 +1326,11 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       git(project, "commit", "-m", "Retire script");
       const target = gitRefreshTarget(project, await readGitState(project), false);
       const detector = await import("../../src/services/extensionless.js");
-      const detect = detector.resolveExtensionlessExtensionStrict;
+      const readHead = detector.readOpenFileHead;
       let switched = false;
-      const probe = vi.spyOn(detector, "resolveExtensionlessExtensionStrict").mockImplementation(async abs => {
-        const result = await detect(abs);
-        if (!switched && abs === file && getIndexingProgress(project)?.phase === "removing deleted files") {
+      const probe = vi.spyOn(detector, "readOpenFileHead").mockImplementation(async (...args) => {
+        const result = await readHead(...args);
+        if (!switched && getIndexingProgress(project)?.phase === "removing deleted files") {
           switched = true;
           git(project, "checkout", "other");
         }

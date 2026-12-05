@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 
 import { createHash, type Hash } from "node:crypto";
-import { constants as fsConstants, lstatSync, statSync } from "node:fs";
+import { type BigIntStats, constants as fsConstants, lstatSync, statSync } from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { callbackify } from "node:util";
@@ -36,8 +36,8 @@ import { ensureDynamicLanguages, gdscriptParserAvailable, getAstGrepLang, rebuil
 import { ensureArtifactsIndexed, loadConfig, removeAllArtifacts } from "./context-artifacts.js";
 import { analyzeElixirTemplate, ensureElixirTemplateParsers, isElixirTemplateExtension } from "./elixir-templates.js";
 import { generateEmbeddings, prepareDocumentText } from "./embeddings.js";
-import { detectExtensionFromSource, resolveExtensionlessExtensionStrict } from "./extensionless.js";
-import type { GitRefreshTarget } from "./git-state.js";
+import { detectExtensionFromSource, readOpenFileHead, resolveExtensionlessExtensionStrict } from "./extensionless.js";
+import { type GitRefreshTarget, gitRefreshTarget, readGitState } from "./git-state.js";
 import { createIgnoreFilter, shouldIgnore } from "./ignore.js";
 import {
   CURRENT_INDEX_FORMAT_VERSION,
@@ -1033,7 +1033,11 @@ async function removeAbsentFiles(
   for (const file of hashes.keys()) {
     if (current.has(file)) continue;
     try {
-      if (!await deleteFileChunks(collection, file, waitForCompletion || pending.has(file), canDelete, () => verifyRemoval(file))) break;
+      const verify = () => verifyRemoval(file);
+      const deleted = pending.has(file)
+        ? await pruneSupersededFileChunks(collection, file, new Set(), canDelete, verify)
+        : await deleteFileChunks(collection, file, waitForCompletion, canDelete, verify);
+      if (!deleted) break;
     } catch (error) {
       if (!(error instanceof DeferredFileRemoval)) throw error;
       // Keep original legacy ownership while unclaimed points still exist.
@@ -1057,14 +1061,42 @@ async function removeAbsentFiles(
   return removed;
 }
 
+function sameFileStat(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino && left.size === right.size &&
+    left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+}
+
 async function finishRepairs(
-  collection: string, batch: { relativePath: string; chunks: FileChunk[] }[], repairs: ReadonlySet<string>,
-  canDelete: () => boolean, verifyRoot: () => Promise<void>,
+  collection: string, batch: { relativePath: string; absolutePath: string; contentHash: string; chunks: FileChunk[] }[],
+  repairs: ReadonlySet<string>, canDelete: () => boolean, verifyRoot: () => Promise<void>, maxBytes: number,
 ): Promise<boolean> {
   for (const file of batch) {
     if (!repairs.has(file.relativePath)) continue;
     const currentIds = new Set(file.chunks.map(chunk => chunk.id));
-    if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifyRoot)) return false;
+    let checked: BigIntStats | undefined;
+    const verifySource = async () => {
+      await verifyRoot();
+      if (checked && sameFileStat(checked, statSync(file.absolutePath, { bigint: true }))) return;
+      const changed = () => new Error(`${file.relativePath} changed during repair; run an update to retry`);
+      const handle = await fsp.open(file.absolutePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      try {
+        checked = await handle.stat({ bigint: true });
+        if (!checked.isFile() || checked.size > maxBytes) throw changed();
+        const bytes = Buffer.alloc(Number(checked.size));
+        let offset = 0;
+        while (offset < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          if (bytesRead === 0) throw changed();
+          offset += bytesRead;
+        }
+        if (hashContent(bytes.toString("utf8")) !== file.contentHash) throw changed();
+      } finally {
+        await handle.close();
+      }
+      await verifyRoot();
+      if (!sameFileStat(checked, statSync(file.absolutePath, { bigint: true }))) throw changed();
+    };
+    if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifySource)) return false;
   }
   return true;
 }
@@ -1081,8 +1113,14 @@ export async function getIndexableFiles(
 
 async function captureIndexRoot(projectPath: string, projectId?: string, target?: GitRefreshTarget) {
   const rootBefore = await fsp.stat(projectPath, { bigint: true });
+  let checkout = target;
+  // A named branch selected this collection. Different refs may sanitize to the same ID.
+  if (!checkout && projectId !== undefined && process.env.SOCRATICODE_BRANCH_AWARE === "true" && projectIdFromPath(projectPath, null) !== projectId) {
+    checkout = gitRefreshTarget(projectPath, await readGitState(projectPath), false);
+    if (checkout.projectId !== projectId) throw new Error(`Cannot reconcile files: index identity changed at ${projectPath}`);
+  }
   function verifyIdentity() {
-    if (!target && projectId !== undefined && projectIdFromPath(projectPath) !== projectId) {
+    if (!checkout && projectId !== undefined && projectIdFromPath(projectPath) !== projectId) {
       throw new Error(`Cannot reconcile files: index identity changed at ${projectPath}`);
     }
   }
@@ -1095,7 +1133,7 @@ async function captureIndexRoot(projectPath: string, projectId?: string, target?
   async function verifyRoot() {
     await fsp.access(projectPath, fsConstants.R_OK | fsConstants.X_OK);
     verifyRootStat(await fsp.stat(projectPath, { bigint: true }));
-    await target?.assertCurrent();
+    await checkout?.assertCurrent();
     verifyIdentity();
   }
   verifyIdentity();
@@ -1232,7 +1270,7 @@ async function discoverIndexableFiles(
     // Make the last filesystem observation without yielding after the root and
     // Git check. Glob does not descend into symlinks; extensionless detection
     // also excludes leaf symlinks, while ordinary source files follow them.
-    function eligibleStat() {
+    function eligibleStat(recheckMissing = true): BigIntStats | undefined {
       try {
         let parent = projectPath;
         for (const part of path.normalize(file).split(path.sep).slice(0, -1)) {
@@ -1243,24 +1281,30 @@ async function discoverIndexableFiles(
         return stat.isFile() && stat.size <= maxBytes ? stat : undefined;
       } catch (error) {
         deferReadError(error);
+        if (!recheckMissing) return undefined;
         root.verifyAfterMissingFile();
-        return undefined;
+        return eligibleStat(false);
       }
     }
-    const before = eligibleStat();
-    if (!before) return;
+    if (!eligibleStat()) return;
     if (!indexedByName) {
       let detected: string | null | undefined;
+      let observed: BigIntStats | undefined;
       try {
-        detected = await resolveExtensionlessExtensionStrict(absolute);
+        const handle = await fsp.open(absolute, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+        try {
+          observed = await handle.stat({ bigint: true });
+          if (observed.isFile() && observed.size <= maxBytes) detected = detectExtensionFromSource(await readOpenFileHead(handle));
+        } finally {
+          await handle.close();
+        }
       } catch (error) {
         deferReadError(error);
       }
       await verifyRoot();
       const after = eligibleStat();
       if (!after) return;
-      if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size ||
-          before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || detected === undefined) {
+      if (!observed || !sameFileStat(observed, after) || detected === undefined) {
         throw new DeferredFileRemoval(`${file} changed during its eligibility check; a fresh scan is required`);
       }
       if (detected === null) return;
@@ -1560,7 +1604,7 @@ async function indexProjectLocked(
     }
 
     if (batchChunkData.length === 0) {
-      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
+      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot, effectiveMaxFileBytes) || !ownsLock()) break;
       for (const file of fileBatch) {
         hashes.set(file.relativePath, file.contentHash);
         pathsToRepair.delete(file.relativePath);
@@ -1629,7 +1673,7 @@ async function indexProjectLocked(
       );
     });
 
-    if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
+    if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot, effectiveMaxFileBytes) || !ownsLock()) break;
 
     // Update hashes for this batch's files
     for (const file of fileBatch) {
@@ -2083,7 +2127,7 @@ export async function updateProjectIndex(
       }
 
       if (batchChunkData.length === 0) {
-        if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
+        if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot, effectiveMaxFileBytes) || !ownsLock()) break;
         for (const file of fileBatch) {
           hashes.set(file.relativePath, file.contentHash);
           pathsToRepair.delete(file.relativePath);
@@ -2145,7 +2189,7 @@ export async function updateProjectIndex(
       const verifyRepairSource = fileBatch.some(file => pathsToRepair.has(file.relativePath)) ? verifyRoot : undefined;
       await upsertPreEmbeddedChunks(collection, batchPoints, ownsLock, verifyRepairSource);
 
-      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot) || !ownsLock()) break;
+      if (!await finishRepairs(collection, fileBatch, pathsToRepair, canDelete, verifyRoot, effectiveMaxFileBytes) || !ownsLock()) break;
 
       // Update hashes and counts for this batch's files
       for (const file of fileBatch) {
