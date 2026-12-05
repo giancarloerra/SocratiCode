@@ -327,6 +327,31 @@ describe("watcher (unit)", () => {
   });
 
   describe("stopWatching", () => {
+    it("cancels another pending repair when a native unsubscribe fails during shutdown", async () => {
+      const other = path.resolve(TEST_PROJECT, "../pending-repair");
+      const locks = await import("../../src/services/lock.js");
+      const inspect = vi.spyOn(locks, "isProjectIdentityLocked");
+      let blocked = true;
+      inspect.mockImplementation(async (id, op) => blocked && id === "pending-id" && op === "prune");
+      mockProjectIdFromPath.mockImplementation(p => p === other ? "pending-id" : "test-project-id");
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 1 });
+      try {
+        expect(await startWatching(TEST_PROJECT)).toBe(true);
+        const pending = new PendingIndexRepairsError(["source pending"], "pending-id");
+        await expect(withRepairWatcher(other, Promise.reject(pending))).rejects.toBe(pending);
+        const failure = new Error("native unsubscribe failed");
+        mockUnsubscribe.mockRejectedValueOnce(failure);
+        await expect(stopAllWatchers()).rejects.toBe(failure);
+        blocked = false;
+        await new Promise(resolve => setTimeout(resolve, 2_500));
+        expect(isWatching(other)).toBe(false);
+      } finally {
+        inspect.mockRestore();
+        await stopAllWatchers();
+        mockProjectIdFromPath.mockReturnValue("test-project-id");
+      }
+    });
+
     it("stops an active watcher and releases lock", async () => {
       await startWatching(TEST_PROJECT);
       expect(isWatching(TEST_PROJECT)).toBe(true);

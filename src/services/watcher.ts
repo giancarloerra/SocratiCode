@@ -40,8 +40,15 @@ import { assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamati
 /** Active subscriptions per project path */
 const subscriptions = new Map<string, AsyncSubscription & { projectId: string; scheduleUpdate(): void }>();
 
-/** A repair may finish while another process is deciding whether removal can proceed. */
-const deferredRepairWatches = new Map<string, { projectId: string; controller: AbortController; done: Promise<void> }>();
+/** Track a repair from its first registration attempt through any deferred retry. */
+const repairWatchStarts = new Map<string, {
+  projectId: string;
+  controller: AbortController;
+  first: Promise<boolean>;
+  done: Promise<void>;
+}>();
+const allWatchers = Symbol("all watchers");
+const watcherStops = new Map<string | typeof allWatchers, Promise<void>>();
 
 /** Debounce timers per project */
 const debounceTimers = new Map<string, NodeJS.Timeout>();
@@ -591,21 +598,35 @@ export async function startWatching(
   }
 }
 
-/** Retry only a repair registration blocked by removal. A successful removal leaves no index to watch. */
-function deferRepairWatch(projectPath: string, projectId: string): void {
+/** Report the first attempt immediately; only a removal barrier defers registration. */
+function startRepairWatch(projectPath: string, projectId: string, onProgress?: (message: string) => void): Promise<boolean> {
   const resolved = path.resolve(projectPath);
-  const previous = deferredRepairWatches.get(resolved);
-  if (previous?.projectId === projectId && !previous.controller.signal.aborted) return;
+  if (watcherStops.has(resolved) || watcherStops.has(allWatchers)) return Promise.resolve(false);
+  const previous = repairWatchStarts.get(resolved);
+  if (previous?.projectId === projectId && !previous.controller.signal.aborted) return previous.first;
+  // An earlier checkout can report its repair after this checkout already queued one.
+  if (previous && projectIdFromPath(resolved) !== projectId) return Promise.resolve(false);
   previous?.controller.abort();
   const controller = new AbortController();
   const { signal } = controller;
-
-  const retry = async () => {
+  const attempt = () => startWatching(resolved, onProgress, true, projectId, signal);
+  const initial = attempt();
+  const first = initial.catch((error: unknown) => {
+    if (error instanceof ReclamationBarrierError) return false;
+    throw error;
+  });
+  const finishRegistration = async () => {
+    try {
+      await initial;
+      return;
+    } catch (error) {
+      if (!(error instanceof ReclamationBarrierError)) return; // The initial caller receives this error.
+    }
     while (!signal.aborted) {
       await delay(DEBOUNCE_MS, undefined, { signal, ref: false });
       if (getWatcherMode() !== "auto" || signal.aborted) return;
       try {
-        const started = await startWatching(resolved, undefined, true, projectId, signal);
+        const started = await attempt();
         const subscription = subscriptions.get(resolved);
         if (started && !signal.aborted && subscription?.projectId === projectId) subscription.scheduleUpdate();
         return;
@@ -614,14 +635,15 @@ function deferRepairWatch(projectPath: string, projectId: string): void {
       }
     }
   };
-  const done = retry().catch((error: unknown) => {
+  const done = finishRegistration().catch((error: unknown) => {
     if (!signal.aborted) logger.error("Deferred repair watcher could not start", {
       projectPath: resolved, error: error instanceof Error ? error.message : String(error),
     });
   }).finally(() => {
-    if (deferredRepairWatches.get(resolved)?.controller === controller) deferredRepairWatches.delete(resolved);
+    if (repairWatchStarts.get(resolved)?.controller === controller) repairWatchStarts.delete(resolved);
   });
-  deferredRepairWatches.set(resolved, { projectId, controller, done });
+  repairWatchStarts.set(resolved, { projectId, controller, first, done });
+  return first;
 }
 
 /**
@@ -635,13 +657,8 @@ export async function startWatchingAutomatically(
   repairProjectId?: string,
 ): Promise<boolean> {
   if (getWatcherMode() !== "auto") return false;
-  try {
-    return await startWatching(projectPath, onProgress, true, repairProjectId);
-  } catch (error) {
-    if (repairProjectId === undefined || !(error instanceof ReclamationBarrierError)) throw error;
-    deferRepairWatch(projectPath, repairProjectId);
-    return false;
-  }
+  if (repairProjectId !== undefined) return startRepairWatch(projectPath, repairProjectId, onProgress);
+  return startWatching(projectPath, onProgress, true);
 }
 
 /** Keep automatic refresh available when only individual file repairs are pending. */
@@ -661,17 +678,26 @@ export async function withRepairWatcher<T>(projectPath: string, indexing: Promis
   }
 }
 
-/** Stop watching a project directory */
-export async function stopWatching(projectPath: string): Promise<void> {
-  const resolvedPath = path.resolve(projectPath);
-  const pending = deferredRepairWatches.get(resolvedPath);
-  if (pending) {
-    pending.controller.abort();
-    await pending.done;
-  }
-  const subscription = subscriptions.get(resolvedPath);
+/** Publish the stop before draining work, so concurrent stops wait for the same cleanup. */
+function runWatcherStop(key: string | typeof allWatchers, stop: () => Promise<void>): Promise<void> {
+  const running = watcherStops.get(key);
+  if (running) return running;
+  const done = Promise.resolve().then(stop).finally(() => { watcherStops.delete(key); });
+  watcherStops.set(key, done);
+  return done;
+}
 
-  if (subscription) {
+/** Stop watching a project directory and cancel any in-flight repair registration. */
+export function stopWatching(projectPath: string): Promise<void> {
+  const resolvedPath = path.resolve(projectPath);
+  return runWatcherStop(resolvedPath, async () => {
+    const pending = repairWatchStarts.get(resolvedPath);
+    if (pending) {
+      pending.controller.abort();
+      await pending.done;
+    }
+    const subscription = subscriptions.get(resolvedPath);
+    if (!subscription) return;
     await subscription.unsubscribe();
     subscriptions.delete(resolvedPath);
     watcherErrorCounts.delete(resolvedPath);
@@ -681,17 +707,20 @@ export async function stopWatching(projectPath: string): Promise<void> {
       clearTimeout(timer);
       debounceTimers.delete(resolvedPath);
     }
-
     await releaseProjectLock(resolvedPath, "watch", subscription.projectId);
     logger.info("File watcher stopped", { projectPath: resolvedPath });
-  }
+  });
 }
 
-/** Stop all active watchers */
-export async function stopAllWatchers(): Promise<void> {
-  for (const projectPath of new Set([...subscriptions.keys(), ...deferredRepairWatches.keys()])) {
-    await stopWatching(projectPath);
-  }
+/** Stop all active watchers and pending repair registrations. */
+export function stopAllWatchers(): Promise<void> {
+  return runWatcherStop(allWatchers, async () => {
+    const paths = new Set([...subscriptions.keys(), ...repairWatchStarts.keys()]);
+    const results = await Promise.allSettled([...paths].map(stopWatching));
+    const failures = results.filter(result => result.status === "rejected");
+    if (failures.length === 1) throw failures[0].reason;
+    if (failures.length > 1) throw new AggregateError(failures.map(result => result.reason), "Failed to stop file watchers");
+  });
 }
 
 /** Check if a specific project is being watched */

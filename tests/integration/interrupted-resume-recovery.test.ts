@@ -1323,6 +1323,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       const pending = new PendingIndexRepairsError(["file.txt pending"], id);
       await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
       await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+      const oldIdentity = new PendingIndexRepairsError(["older checkout"], `${id}-previous`);
+      await expect(withRepairWatcher(project, Promise.reject(oldIdentity))).rejects.toBe(oldIdentity);
       expect(isWatching(project)).toBe(false);
       if (action === "stop") await handleIndexTool("codebase_watch", { projectPath: project, action: "stop" });
       if (action === "shutdown") await stopAllWatchers();
@@ -1346,6 +1348,67 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await lock.releaseIdentityLock(id, "graph");
       await stopWatching(project);
       await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false));
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each(["initial", "deferred"] as const)("keeps a repair from attaching during stop, including competing requests (%s)", async stage => {
+    const project = path.join(await fsp.realpath(root), "stopping-repair");
+    await writeFiles(project, { "file.txt": "original" });
+    await indexProject(project);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const id = projectIdFromPath(project);
+    const { acquireReclamationBarrier } = await import("../../src/services/reclamation-barrier.js");
+    const { PendingIndexRepairsError } = await import("../../src/services/indexer.js");
+    const { stopAllWatchers } = await import("../../src/services/watcher.js");
+    const pending = new PendingIndexRepairsError(["file.txt requires repair"], id);
+    const request = () => expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+    const client = getClient();
+    const get = client.getCollection.bind(client);
+    let releaseLookup!: () => void;
+    const gate = new Promise<void>(resolve => { releaseLookup = resolve; });
+    let entered = false;
+    const lookup = vi.spyOn(client, "getCollection").mockImplementation(async (...args) => {
+      if (args[0] === collectionName(id) && !entered) { entered = true; await gate; }
+      return get(...args);
+    });
+    let endRefusal!: () => void;
+    const refusal = new Promise<void>(resolve => { endRefusal = resolve; });
+    const operations: Promise<unknown>[] = [];
+    try {
+      if (stage === "deferred") {
+        const first = await acquireReclamationBarrier(id);
+        expect(first).not.toBeNull();
+        try { await request(); } finally { await first?.release(); }
+      } else {
+        operations.push(request());
+      }
+      await vi.waitFor(() => expect(entered).toBe(true), { timeout: 8_000 });
+      const stop = stage === "deferred" ? stopAllWatchers : () => stopWatching(project);
+      let stopped = false;
+      const stopping = stop().then(() => { stopped = true; });
+      operations.push(stopping);
+      let barrierEntered = false;
+      const removing = acquireReclamationBarrier(id, async () => { barrierEntered = true; await refusal; return false; });
+      operations.push(removing);
+      await vi.waitFor(() => expect(barrierEntered).toBe(true));
+      expect(stopped).toBe(false);
+      await request();
+      releaseLookup();
+      await stopping;
+      endRefusal();
+      expect(await removing).toBeNull();
+      await new Promise(resolve => setTimeout(resolve, 3_000));
+      expect(isWatching(project)).toBe(false);
+      // A fresh request after stop has completed can register normally.
+      await request();
+      expect(isWatching(project)).toBe(true);
+    } finally {
+      releaseLookup();
+      endRefusal();
+      await Promise.allSettled(operations);
+      lookup.mockRestore();
+      await stopWatching(project);
       await cleanupTestCollections(project);
     }
   });
