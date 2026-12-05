@@ -248,7 +248,7 @@ describe("watcher (unit)", () => {
       }
     });
 
-    it("rebinds a live watcher for a repair with destination-only extensions", async () => {
+    it.each(["ordinary", "repair"])("rebinds a live %s watcher for a repair with destination-only extensions", async origin => {
       vi.useFakeTimers();
       const native = (await import("@parcel/watcher")).default;
       const { resolveEffectiveIndexProfile } = await import("../../src/services/index-profile.js");
@@ -261,7 +261,7 @@ describe("watcher (unit)", () => {
         ...base, extensionLanguageMap: name === "codebase_destination-id" ? { ".destinationonly": ".ts" } : {},
       }));
       try {
-        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, current)).toBe(true);
+        expect(await startWatchingAutomatically(TEST_PROJECT, undefined, origin === "repair" ? current : undefined)).toBe(true);
         await mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "ignored.destinationonly"), type: "update" }]);
         expect(mockUpdateProjectIndex).not.toHaveBeenCalled();
         current = "destination-id";
@@ -274,7 +274,7 @@ describe("watcher (unit)", () => {
         await mockSubscribeCallback?.(null, [{ path: path.join(RESOLVED_PROJECT, "new.destinationonly"), type: "update" }]);
         await vi.advanceTimersByTimeAsync(2100);
         expect(mockUpdateProjectIndex).toHaveBeenCalledOnce();
-        expect(mockUpdateProjectIndex.mock.calls[0][3]).toMatchObject({ projectId: current });
+        expect(mockUpdateProjectIndex.mock.calls[0][3]).toMatchObject({ projectId: current, allowCreate: false });
         expect(native.subscribe).toHaveBeenCalledOnce();
         expect(mockUnsubscribe).not.toHaveBeenCalled();
       } finally {

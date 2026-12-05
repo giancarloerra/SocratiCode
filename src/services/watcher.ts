@@ -320,7 +320,8 @@ export async function startWatching(
       await releaseProjectLock(resolvedPath, "watch", originalId);
       return true;
     }
-    let watchedId = projectId;
+    // An ordinary subscription adopts the repair guard when it takes over a failed index.
+    let repairId = repairProjectId;
     // Replaceable, not built once: the filter's rules are read off the tree —
     // nested .gitignore files, and the markers a Python or conda environment is
     // recognised by — and the tree changes under a watcher. It is rebuilt after
@@ -346,9 +347,9 @@ export async function startWatching(
     let extensionLanguageMap: Map<string, string> | null = null;
 
     async function updateWatchedProject() {
-      if (repairProjectId === undefined) return updateProjectIndex(resolvedPath, onProgress);
+      if (repairId === undefined) return updateProjectIndex(resolvedPath, onProgress);
       const currentId = projectIdFromPath(resolvedPath);
-      if (currentId !== watchedId) {
+      if (currentId !== repairId) {
         await startWatchingAutomatically(resolvedPath, onProgress, currentId);
         return;
       }
@@ -475,19 +476,19 @@ export async function startWatching(
         // crashing the process or silently dropping the batch. Guard the whole
         // body, mirroring the scheduleUpdate debounce ("log but don't crash").
         try {
-          if (repairProjectId !== undefined && projectIdFromPath(resolvedPath) !== watchedId) {
+          if (repairId !== undefined && projectIdFromPath(resolvedPath) !== repairId) {
             scheduleUpdate();
             return;
           }
           if (extensionLanguageMap === null) {
             try {
-              const ownerDuringLookup = watchedId;
-              const collection = collectionName(repairProjectId === undefined ? projectIdFromPath(resolvedPath) : watchedId);
+              const ownerDuringLookup = repairId;
+              const collection = collectionName(repairId ?? projectIdFromPath(resolvedPath));
               const collectionInfo = await getCollectionInfo(collection);
               const storedProfile = collectionInfo === null
                 ? null
                 : await loadProjectEffectiveProfile(collection);
-              if (ownerDuringLookup !== watchedId) {
+              if (ownerDuringLookup !== repairId) {
                 scheduleUpdate();
                 return;
               }
@@ -583,11 +584,11 @@ export async function startWatching(
     );
 
     const subscription = {
-      get projectId() { return watchedId; },
+      get projectId() { return repairId ?? projectId; },
       scheduleUpdate,
       useProjectId(nextId: string) {
         ig = createIgnoreFilter(resolvedPath);
-        watchedId = nextId;
+        repairId = nextId;
         extensionLanguageMap = null;
         scheduleUpdate();
       },

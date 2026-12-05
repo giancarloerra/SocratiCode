@@ -1241,7 +1241,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each(["native event", "other writer"] as const)("retains a pending handoff edit during %s", async contention => {
+  it.each(["native event", "other writer", "ordinary watcher transfer to a busy index"] as const)("retains a pending handoff edit during %s", async contention => {
     const project = path.join(await fsp.realpath(root), "handoff-edit");
     await writeFiles(project, { "first.txt": "initial" });
     const previousId = process.env.SOCRATICODE_PROJECT_ID;
@@ -1257,6 +1257,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const qdrant = await import("../../src/services/qdrant.js");
     const write = qdrant.upsertPreEmbeddedChunks;
     const lock = await import("../../src/services/lock.js");
+    const progress = vi.spyOn((await import("../../src/services/logger.js")).logger, "info");
     let externalLock = false;
     let entered = false;
     let release!: () => void;
@@ -1274,10 +1275,17 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await indexProject(project);
       git(project, "switch", "original");
       await indexProject(project);
-      const pending = new PendingIndexRepairsError(["first.txt pending"], first);
-      await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
-      git(project, "switch", "replacement");
-      if (contention === "other writer") {
+      if (contention === "ordinary watcher transfer to a busy index") {
+        expect(await startWatchingAutomatically(project)).toBe(true);
+        git(project, "switch", "replacement");
+        const pending = new PendingIndexRepairsError(["first.txt pending"], second);
+        await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+      } else {
+        const pending = new PendingIndexRepairsError(["first.txt pending"], first);
+        await expect(withRepairWatcher(project, Promise.reject(pending))).rejects.toBe(pending);
+        git(project, "switch", "replacement");
+      }
+      if (contention !== "native event") {
         externalLock = await lock.acquireIdentityLock(second, "index");
         expect(externalLock).toBe(true);
       }
@@ -1285,7 +1293,9 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       if (externalLock) {
         // The transferred subscription must retry this event even when its first
         // attempt finds another writer already holding the destination index lock.
-        await new Promise(resolve => setTimeout(resolve, 5_500));
+        await vi.waitFor(() => expect(progress).toHaveBeenCalledWith("Another process is already indexing this project, skipping", {
+          projectPath: project,
+        }), { timeout: 12_000, interval: 100 });
         expect(entered).toBe(false);
         await lock.releaseIdentityLock(second, "index");
         externalLock = false;
@@ -1308,6 +1318,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await stopWatching(project);
       await vi.waitFor(() => expect(isIndexingInProgress(project)).toBe(false), { timeout: 15_000 });
       held.mockRestore();
+      progress.mockRestore();
       for (const id of [first, second]) {
         process.env.SOCRATICODE_PROJECT_ID = id;
         await cleanupTestCollections(project);
