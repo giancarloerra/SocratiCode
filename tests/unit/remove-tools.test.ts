@@ -407,6 +407,34 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
   });
 
+  it.each(["timeout", "inspection error"])("gives conditional restart guidance after signaling when release is unconfirmed: %s", async outcome => {
+    vi.useFakeTimers();
+    try {
+      let checks = 0;
+      mockIsProjectIdentityLocked.mockImplementation(async (_identity, operation) => {
+        if (operation !== "watch") return false;
+        if (++checks > 1 && outcome === "inspection error") throw new Error("lock inspection unavailable");
+        return true;
+      });
+      mockTerminateLockHolder.mockResolvedValueOnce({ terminated: true, pid: 9999 });
+      mockAcquireReclamationBarrier.mockImplementationOnce(async (_identity, drain) => {
+        await drain?.();
+        return null;
+      });
+      const response = handleIndexTool("codebase_remove", { projectPath: TEST_PATH }).then(
+        message => message, (error: Error) => error.message,
+      );
+      await vi.advanceTimersByTimeAsync(11_000);
+      const message = await response;
+      expect(message).toContain(outcome === "timeout" ? "Cannot remove index" : "lock inspection unavailable");
+      expect(message).toContain("If it stopped");
+      expect(message).toContain("original checkout");
+      expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("stops the watcher before removing", async () => {
     mockIsWatching.mockReturnValueOnce(true);
 

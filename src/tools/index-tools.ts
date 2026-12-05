@@ -405,14 +405,14 @@ export async function handleIndexTool(
       const projectId = projectIdFromPath(resolved);
       let refusal: string | undefined;
       const stoppedWatchers = new Set<string>();
-      let remoteWatcherStopped = false;
+      let remoteWatcherSignaled = false;
       function explainRefusal(reason: string): string {
-        if (!stoppedWatchers.size && !remoteWatcherStopped) return reason;
+        if (!stoppedWatchers.size && !remoteWatcherSignaled) return reason;
         const lines = [reason, "", "To restore file watching after the refused removal:"];
         for (const watched of stoppedWatchers) {
           lines.push(`  codebase_watch ${JSON.stringify({ action: "start", projectPath: watched })}`);
         }
-        if (remoteWatcherStopped) lines.push("  In the other watcher's original checkout, run codebase_watch with action=start.");
+        if (remoteWatcherSignaled) lines.push("  The other watcher was sent a stop signal. If it stopped, run codebase_watch with action=start from its original checkout.");
         return lines.join("\n");
       }
       const barrier = await acquireReclamationBarrier(projectId, async () => {
@@ -430,17 +430,16 @@ export async function handleIndexTool(
          * Used after sending SIGTERM so we wait for the other process to exit
          * and release the lock before proceeding with the destructive delete.
          */
-        async function waitForLockRelease(operation: string): Promise<boolean> {
+        async function waitForLockRelease(operation: string): Promise<void> {
           const start = Date.now();
           while (Date.now() - start < LOCK_RELEASE_TIMEOUT_MS) {
-            if (!(await isProjectIdentityLocked(projectId, operation))) return true;
+            if (!(await isProjectIdentityLocked(projectId, operation))) return;
             await new Promise((r) => setTimeout(r, 200));
           }
           logger.warn("Lock was not released within timeout after SIGTERM, checking exclusive locks before removal", {
             projectPath: resolved,
             operation,
           });
-          return false;
         }
 
         // A native subscription may still be attaching under the watch lock.
@@ -466,7 +465,8 @@ export async function handleIndexTool(
           const { terminated, pid } = await terminateLockHolder(resolved, "watch", projectId);
           if (terminated) {
             logger.info("Sent SIGTERM to cross-process watcher before remove", { pid, projectPath: resolved });
-            remoteWatcherStopped = await waitForLockRelease("watch");
+            remoteWatcherSignaled = true;
+            await waitForLockRelease("watch");
           }
         }
 
@@ -519,7 +519,7 @@ export async function handleIndexTool(
         }
         return true;
       }).catch((error: unknown) => {
-        if (!stoppedWatchers.size && !remoteWatcherStopped) throw error;
+        if (!stoppedWatchers.size && !remoteWatcherSignaled) throw error;
         throw new Error(explainRefusal(error instanceof Error ? error.message : String(error)), { cause: error });
       });
       if (!barrier) {

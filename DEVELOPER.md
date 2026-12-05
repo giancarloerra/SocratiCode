@@ -1176,7 +1176,7 @@ Behaviour:
   2. Requests cancellation of in-process indexing and waits up to five minutes for it to drain.
   3. Waits for an in-flight graph build, then takes exclusive ownership of all four writer locks.
      A busy lock or a drain timeout leaves the index in place and reports the reason.
-     If removal already stopped a watcher, the response explains how to restart it.
+     If removal stopped a local watcher or signaled a remote one, the response explains how to restore watching.
      Lock checks, owner lookup and release polling use the identity captured at the start.
   4. Removes the code, graph, context and metadata for that identity and releases the locks.
      Delayed automatic watcher starts check that the index still exists before subscribing.
