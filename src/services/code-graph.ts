@@ -677,13 +677,15 @@ export async function awaitGraphBuild(projectPath: string): Promise<void> {
 }
 
 /** Remove a persisted code graph from Qdrant and clear cache */
-export async function removeGraph(projectPath: string): Promise<void> {
+export async function removeGraph(
+  projectPath: string, projectId = projectIdFromPath(path.resolve(projectPath)), beforeDelete?: () => void,
+): Promise<void> {
   const resolved = path.resolve(projectPath);
+  beforeDelete?.();
   graphCache.delete(resolved);
-  const projectId = projectIdFromPath(resolved);
   const graphCollName = graphCollectionName(projectId);
-  await deleteGraphData(graphCollName);
-  await deleteSymbolGraphData(projectId);
+  await deleteGraphData(graphCollName, beforeDelete);
+  await deleteSymbolGraphData(projectId, beforeDelete);
   dropSymbolGraphCache(projectId);
   logger.info("Removed code graph", { projectPath: resolved });
 }

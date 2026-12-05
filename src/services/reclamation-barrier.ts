@@ -56,7 +56,10 @@ export interface ReclamationBarrier {
 }
 
 /** Take the barrier for an identity, or null when a writer holds any lock it needs; partial acquisition is undone. */
-export async function acquireReclamationBarrier(projectId: string): Promise<ReclamationBarrier | null> {
+export async function acquireReclamationBarrier(
+  projectId: string,
+  drainWriters?: () => Promise<boolean>,
+): Promise<ReclamationBarrier | null> {
   if (heldBarriers.has(projectId)) return null;
 
   const operations = [BARRIER_OPERATION, ...WRITER_OPERATIONS];
@@ -98,6 +101,18 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
       return null;
     }
     acquired.push(operation);
+    // Explicit removal stops existing writers after their replacements are
+    // blocked, then acquires the same exclusive locks as other reclamation.
+    if (operation === BARRIER_OPERATION && drainWriters) {
+      try {
+        if (await drainWriters() && !compromised) continue;
+      } catch (error) {
+        await undo();
+        throw error;
+      }
+      await undo();
+      return null;
+    }
   }
 
   return {

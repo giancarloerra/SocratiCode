@@ -10,7 +10,7 @@ import { ensureQdrantReady, isDockerAvailable } from "../services/docker.js";
 import { finishGitIndex, gitRefreshStatus, prepareGitIndex, stopGitRefresh, withGitRefreshNotice } from "../services/git-refresh.js";
 import { ensureEffectiveEmbeddingReady } from "../services/index-profile.js";
 import { getIndexingInProgressProjects, getIndexingProgress, indexProject, invalidateProjectHashesForIdentity, isIndexingInProgress, removeProjectIndex, requestCancellation, setIndexingProgress, updateProjectIndex } from "../services/indexer.js";
-import { isProjectIdentityLocked, isProjectLocked, terminateLockHolder } from "../services/lock.js";
+import { holdsProjectLock, isProjectIdentityLocked, isProjectLocked, terminateLockHolder } from "../services/lock.js";
 import { logger } from "../services/logger.js";
 import {
   getProjectReclamationInventory,
@@ -18,7 +18,7 @@ import {
   type ProjectReclamationEntry,
   removeProjectReclamationEntry,
 } from "../services/qdrant.js";
-import { acquireReclamationBarrier, WRITER_OPERATIONS } from "../services/reclamation-barrier.js";
+import { acquireReclamationBarrier, ReclamationBarrierError, WRITER_OPERATIONS } from "../services/reclamation-barrier.js";
 import { dropSymbolGraphCache } from "../services/symbol-graph-cache.js";
 import { resetSymbolGraphCollectionCache } from "../services/symbol-graph-store.js";
 import { getWatchedProjects, isWatching, startWatching, startWatchingAutomatically, stopWatching, withRepairWatcher } from "../services/watcher.js";
@@ -391,96 +391,121 @@ export async function handleIndexTool(
 
     case "codebase_remove": {
       const resolved = path.resolve(projectPath);
-      stopGitRefresh(resolved);
-      // How long to wait for a SIGTERM'd cross-process to release its lock
-      const SIGNAL_TIMEOUT_MS = 10_000;
-      // How long to wait for a same-process batch to drain after cancellation.
-      // Embedding a large batch (hundreds of chunks) via an external API can take
-      // several minutes. 5 minutes is a safe upper bound; the loop exits as soon
-      // as the batch finishes, so in the common case it completes in seconds.
-      const DRAIN_TIMEOUT_MS = 5 * 60_000;
+      const projectId = projectIdFromPath(resolved);
+      let refusal: string | undefined;
+      const barrier = await acquireReclamationBarrier(projectId, async () => {
+        stopGitRefresh(resolved);
+        // How long to wait for a SIGTERM'd cross-process to release its lock
+        const LOCK_RELEASE_TIMEOUT_MS = 10_000;
+        // How long to wait for a same-process batch to drain after cancellation.
+        // Embedding a large batch (hundreds of chunks) via an external API can take
+        // several minutes. 5 minutes is a safe upper bound; the loop exits as soon
+        // as the batch finishes, so in the common case it completes in seconds.
+        const DRAIN_TIMEOUT_MS = 5 * 60_000;
 
-      /**
-       * Poll until isProjectLocked returns false or the timeout elapses.
-       * Used after sending SIGTERM so we wait for the other process to exit
-       * and release the lock before proceeding with the destructive delete.
-       */
-      async function waitForLockRelease(operation: string): Promise<void> {
-        const start = Date.now();
-        while (Date.now() - start < SIGNAL_TIMEOUT_MS) {
-          if (!(await isProjectLocked(resolved, operation))) return;
-          await new Promise((r) => setTimeout(r, 200));
+        /**
+         * Poll until isProjectLocked returns false or the timeout elapses.
+         * Used after sending SIGTERM so we wait for the other process to exit
+         * and release the lock before proceeding with the destructive delete.
+         */
+        async function waitForLockRelease(operation: string): Promise<void> {
+          const start = Date.now();
+          while (Date.now() - start < LOCK_RELEASE_TIMEOUT_MS) {
+            if (!(await isProjectLocked(resolved, operation))) return;
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          logger.warn("Lock was not released within timeout after SIGTERM, checking exclusive locks before removal", {
+            projectPath: resolved,
+            operation,
+          });
         }
-        logger.warn("Lock was not released within timeout after SIGTERM, proceeding with remove", {
-          projectPath: resolved,
-          operation,
-        });
-      }
 
-      // 1a. Stop same-process watcher
-      if (isWatching(resolved)) {
-        await stopWatching(resolved);
-        logger.info("Stopped watcher before removing index", { projectPath: resolved });
-      }
-
-      // 1b. Terminate watcher in another process (cross-process)
-      if (await isProjectLocked(resolved, "watch")) {
-        const { terminated, pid } = await terminateLockHolder(resolved, "watch");
-        if (terminated) {
-          logger.info("Sent SIGTERM to cross-process watcher before remove", { pid, projectPath: resolved });
-          await waitForLockRelease("watch");
+        // A native subscription may still be attaching under the watch lock.
+        // Drain it and any running watcher for this identity before deletion.
+        const watchDeadline = Date.now() + LOCK_RELEASE_TIMEOUT_MS;
+        while (true) {
+          for (const watched of new Set([resolved, ...getWatchedProjects(projectId)])) {
+            if (isWatching(watched)) await stopWatching(watched);
+          }
+          if (!holdsProjectLock(resolved, "watch", projectId)) break;
+          if (Date.now() >= watchDeadline) {
+            refusal = `Cannot remove index for ${projectPath}: the local watcher is still attaching or stopping. Retry after it stops.`;
+            return false;
+          }
+          await new Promise(resolve => setTimeout(resolve, 200));
         }
-      }
 
-      // 2a. Cancel same-process indexing and drain.
-      // Track whether indexing was in-flight in THIS process so we do not
-      // fall through to the cross-process path below (getLockHolderPid
-      // explicitly guards against returning our own PID, so terminateLockHolder
-      // can never send ourselves a signal).
-      const wasIndexingInThisProcess = isIndexingInProgress(resolved);
-      if (wasIndexingInThisProcess) {
-        requestCancellation(resolved);
-        logger.info("Requested cancellation of in-progress indexing before remove", { projectPath: resolved });
-        const drainStart = Date.now();
-        while (isIndexingInProgress(resolved) && Date.now() - drainStart < DRAIN_TIMEOUT_MS) {
-          await new Promise((r) => setTimeout(r, 200));
+        // 1b. Terminate watcher in another process (cross-process)
+        if (await isProjectLocked(resolved, "watch")) {
+          const { terminated, pid } = await terminateLockHolder(resolved, "watch");
+          if (terminated) {
+            logger.info("Sent SIGTERM to cross-process watcher before remove", { pid, projectPath: resolved });
+            await waitForLockRelease("watch");
+          }
         }
-        if (isIndexingInProgress(resolved)) {
-          // The current batch is still running. Deleting the Qdrant collection now
-          // would cause "Not Found" upsert errors as the batch finishes writing.
-          // We cannot forcibly interrupt an in-process async batch — cancellation
-          // fires at the next batch boundary. Refuse the remove and let the user retry.
-          logger.warn("In-process indexing did not drain within 5 min timeout, refusing remove to prevent data corruption", { projectPath: resolved });
-          return [
-            `⚠ Cannot remove index for ${projectPath}: indexing is still running.`,
-            "",
-            "Cancellation has been requested. The current embedding batch will finish shortly.",
-            "Please wait a moment and try codebase_remove again, or call codebase_stop first.",
-          ].join("\n");
+
+        // 2a. Cancel same-process indexing and drain.
+        // Track whether indexing was in-flight in THIS process so we do not
+        // fall through to the cross-process path below (getLockHolderPid
+        // explicitly guards against returning our own PID, so terminateLockHolder
+        // can never send ourselves a signal).
+        const wasIndexingInThisProcess = isIndexingInProgress(resolved);
+        if (wasIndexingInThisProcess) {
+          requestCancellation(resolved);
+          logger.info("Requested cancellation of in-progress indexing before remove", { projectPath: resolved });
+          const drainStart = Date.now();
+          while (isIndexingInProgress(resolved) && Date.now() - drainStart < DRAIN_TIMEOUT_MS) {
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          if (isIndexingInProgress(resolved)) {
+            // The current batch is still running. Deleting the Qdrant collection now
+            // would cause "Not Found" upsert errors as the batch finishes writing.
+            // We cannot forcibly interrupt an in-process async batch — cancellation
+            // fires at the next batch boundary. Refuse the remove and let the user retry.
+            logger.warn("In-process indexing did not drain within 5 min timeout, refusing remove to prevent data corruption", { projectPath: resolved });
+            refusal = [
+              `⚠ Cannot remove index for ${projectPath}: indexing is still running.`,
+              "",
+              "Cancellation has been requested. The current embedding batch will finish shortly.",
+              "Please wait a moment and try codebase_remove again, or call codebase_stop first.",
+            ].join("\n");
+            return false;
+          }
         }
-      }
 
-      // 2b. Terminate indexing in another process (cross-process only — skip if we
-      // already handled it in-process, because terminateLockHolder cannot signal our
-      // own PID and would otherwise log a misleading "failed to terminate" warning).
-      if (!wasIndexingInThisProcess && (await isProjectLocked(resolved, "index"))) {
-        const { terminated, pid } = await terminateLockHolder(resolved, "index");
-        if (terminated) {
-          logger.info("Sent SIGTERM to cross-process indexing before remove", { pid, projectPath: resolved });
-          await waitForLockRelease("index");
-        } else {
-          logger.warn("Failed to terminate cross-process indexing, proceeding with remove", { projectPath: resolved });
+        // 2b. Terminate indexing in another process (cross-process only — skip if we
+        // already handled it in-process, because terminateLockHolder cannot signal our
+        // own PID and would otherwise log a misleading "failed to terminate" warning).
+        if (!wasIndexingInThisProcess && (await isProjectLocked(resolved, "index"))) {
+          const { terminated, pid } = await terminateLockHolder(resolved, "index");
+          if (terminated) {
+            logger.info("Sent SIGTERM to cross-process indexing before remove", { pid, projectPath: resolved });
+            await waitForLockRelease("index");
+          } else {
+            logger.warn("Failed to terminate cross-process indexing, checking exclusive locks before removal", { projectPath: resolved });
+          }
         }
-      }
 
-      // 3. Wait for any in-flight graph build to finish
-      if (isGraphBuildInProgress(resolved)) {
-        logger.info("Waiting for in-flight graph build to finish before remove", { projectPath: resolved });
-        await awaitGraphBuild(resolved);
+        // 3. Wait for any in-flight graph build to finish
+        if (isGraphBuildInProgress(resolved)) {
+          logger.info("Waiting for in-flight graph build to finish before remove", { projectPath: resolved });
+          await awaitGraphBuild(resolved);
+        }
+        return true;
+      });
+      if (!barrier) {
+        return refusal ?? `Cannot remove index for ${projectPath}: another writer or removal holds a required lock. Retry after it stops.`;
       }
-
-      await removeProjectIndex(projectPath);
-      return `Removed index for: ${projectPath}`;
+      try {
+        const assertOwned = () => {
+          if (barrier.isCompromised()) throw new ReclamationBarrierError(projectId, "index removal stopped because its lock was lost");
+        };
+        await removeProjectIndex(projectPath, projectId, assertOwned);
+        assertOwned();
+        return `Removed index for: ${projectPath}`;
+      } finally {
+        await barrier.release();
+      }
     }
 
     case "codebase_prune": {

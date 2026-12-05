@@ -47,7 +47,7 @@ vi.mock("../../src/services/logger.js", () => ({
   logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
-import { acquireIdentityLock, holdsIdentityLock, LockInspectionError, releaseAllLocks } from "../../src/services/lock.js";
+import { acquireIdentityLock, holdsIdentityLock, LockInspectionError, releaseAllLocks, releaseIdentityLock } from "../../src/services/lock.js";
 import {
   acquireReclamationBarrier,
   assertNoReclamationBarrier,
@@ -104,6 +104,28 @@ describe("acquireReclamationBarrier", () => {
     await barrier?.release();
     expect(isReclamationBarrierHeld(IDENTITY)).toBe(false);
     expect(heldKeys()).toEqual([]);
+  });
+
+  it("blocks replacement writers before explicit removal drains the existing owners", async () => {
+    expect(await acquireIdentityLock(IDENTITY, "index")).toBe(true);
+    const barrier = await acquireReclamationBarrier(IDENTITY, async () => {
+      expect(isReclamationBarrierHeld(IDENTITY)).toBe(true);
+      expect(heldKeys()).toEqual([`${IDENTITY}-index`, `${IDENTITY}-prune`]);
+      await releaseIdentityLock(IDENTITY, "index");
+      return true;
+    });
+    expect(barrier).not.toBeNull();
+    await barrier?.release();
+    expect(heldKeys()).toEqual([]);
+  });
+
+  it("releases the removal gate when draining is refused or fails", async () => {
+    await expect(acquireReclamationBarrier(IDENTITY, async () => false)).resolves.toBeNull();
+    expect(heldKeys()).toEqual([]);
+    await expect(acquireReclamationBarrier(IDENTITY, async () => { throw new Error("cannot inspect watcher"); }))
+      .rejects.toThrow("cannot inspect watcher");
+    expect(heldKeys()).toEqual([]);
+    expect(isReclamationBarrierHeld(IDENTITY)).toBe(false);
   });
 
   it("refuses while another process holds a writer lock, and leaves nothing behind", async () => {

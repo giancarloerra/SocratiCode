@@ -1344,7 +1344,7 @@ export async function cleanStaleGenerations(
 // ── Bulk delete ──────────────────────────────────────────────────────────
 
 /** Delete all symbol-graph data for a project (best-effort). */
-export async function deleteSymbolGraphData(projectId: string): Promise<void> {
+export async function deleteSymbolGraphData(projectId: string, beforeDelete?: () => void): Promise<void> {
   const qdrant = storeClient();
   const names = [
     symgraphMetaCollectionName(projectId),
@@ -1354,6 +1354,7 @@ export async function deleteSymbolGraphData(projectId: string): Promise<void> {
   const existing = await qdrant.getCollections();
   for (const name of names) {
     if (existing.collections.some((c) => c.name === name)) {
+      beforeDelete?.();
       try {
         await qdrant.deleteCollection(name);
         collectionsReady.delete(name);

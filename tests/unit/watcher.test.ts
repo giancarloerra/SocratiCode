@@ -165,7 +165,7 @@ describe("watcher (unit)", () => {
 
     it("acquires a cross-process lock", async () => {
       await startWatching(TEST_PROJECT);
-      expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false });
+      expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false, projectId: "test-project-id" });
     });
 
     it("skips if already watching (idempotent)", async () => {
@@ -199,7 +199,7 @@ describe("watcher (unit)", () => {
 
       expect(result).toBe(false);
       expect(isWatching(TEST_PROJECT)).toBe(false);
-      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch");
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
       expect(progress.some((m) => m.includes("Failed to start watching"))).toBe(true);
     });
 
@@ -319,7 +319,7 @@ describe("watcher (unit)", () => {
       await stopWatching(TEST_PROJECT);
       expect(isWatching(TEST_PROJECT)).toBe(false);
       expect(mockUnsubscribe).toHaveBeenCalled();
-      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch");
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
     });
 
     it("does nothing for a non-watched project", async () => {
@@ -1063,9 +1063,26 @@ describe("watcher (unit)", () => {
   // ── ensureWatcherStarted ───────────────────────────────────────────────
 
   describe("startWatchingAutomatically", () => {
-    it("preserves automatic startup when the mode is unset", async () => {
+    it("preserves automatic startup for an existing index when the mode is unset", async () => {
+      mockGetCollectionInfo.mockResolvedValue({ pointsCount: 0 });
       await expect(startWatchingAutomatically(TEST_PROJECT)).resolves.toBe(true);
       expect(isWatching(TEST_PROJECT)).toBe(true);
+    });
+
+    it("releases the watch lock without subscribing when the index was removed", async () => {
+      mockGetCollectionInfo.mockResolvedValue(null);
+      await expect(startWatchingAutomatically(TEST_PROJECT)).resolves.toBe(false);
+      expect(isWatching(TEST_PROJECT)).toBe(false);
+      expect(mockReleaseProjectLock).toHaveBeenCalled();
+      expect((await import("@parcel/watcher")).default.subscribe).not.toHaveBeenCalled();
+    });
+
+    it("releases the watch lock and preserves index lookup failures", async () => {
+      const unavailable = new Error("Qdrant unavailable");
+      mockGetCollectionInfo.mockRejectedValueOnce(unavailable);
+      await expect(startWatchingAutomatically(TEST_PROJECT)).rejects.toBe(unavailable);
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
+      expect(isWatching(TEST_PROJECT)).toBe(false);
     });
 
     it.each(["manual", "off", "git"])("does no watcher work in %s mode", async (mode) => {

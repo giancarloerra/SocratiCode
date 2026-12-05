@@ -37,7 +37,7 @@ import {
 import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
 
 /** Active subscriptions per project path */
-const subscriptions = new Map<string, AsyncSubscription>();
+const subscriptions = new Map<string, AsyncSubscription & { projectId: string }>();
 
 /** Debounce timers per project */
 const debounceTimers = new Map<string, NodeJS.Timeout>();
@@ -231,6 +231,7 @@ function buildIgnoreGlobs(): string[] {
 export async function startWatching(
   projectPath: string,
   onProgress?: (message: string) => void,
+  requireExistingIndex = false,
 ): Promise<boolean> {
   const resolvedPath = path.resolve(projectPath);
 
@@ -247,8 +248,9 @@ export async function startWatching(
     return true;
   }
 
+  const projectId = projectIdFromPath(resolvedPath);
   try {
-    await assertNoReclamationBarrier(projectIdFromPath(resolvedPath));
+    await assertNoReclamationBarrier(projectId);
   } catch (err) {
     const message = `Refusing to watch: ${err instanceof Error ? err.message : String(err)}`;
     logger.info(message, { projectPath: resolvedPath });
@@ -258,38 +260,51 @@ export async function startWatching(
 
   // Acquire cross-process lock for watching, non-reentrantly: a watch lock
   // this process already holds is another watcher's or reclamation's.
-  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false });
+  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false, projectId });
   if (!lockAcquired) {
     logger.info("Another process is already watching this project, skipping", { projectPath: resolvedPath });
     onProgress?.(`Another process is already watching ${resolvedPath}, skipping`);
     return false;
   }
 
-  // Replaceable, not built once: the filter's rules are read off the tree —
-  // nested .gitignore files, and the markers a Python or conda environment is
-  // recognised by — and the tree changes under a watcher. It is rebuilt after
-  // each successful or partially repaired update so the events that follow
-  // reflect the current rules. A marker appearing or vanishing schedules
-  // that update in the first place (see the event filter below).
-  let ig = createIgnoreFilter(resolvedPath);
-  const ignoreGlobs = buildIgnoreGlobs();
-
-  // While an update runs, `ig` is the state the tree had when it started, and
-  // an environment event arriving in that window cannot be judged against it.
-  // Remember every update request instead of starting a competing update: the
-  // index lock makes that competing call a no-op, and it could otherwise clear
-  // the environment event that requires reconciliation. Exactly one update is
-  // scheduled after the active one finishes (review finding).
-  let watcherActive = true;
-  let updateRunning = false;
-  let updateRequestedWhileRunning = false;
-
-  // Reset error count
-  watcherErrorCounts.set(resolvedPath, 0);
-
-  let extensionLanguageMap: Map<string, string> | null = null;
+  // Check under the subscription lock. A delayed automatic start must not
+  // watch an index that has already been removed.
+  if (requireExistingIndex) {
+    const info = await getCollectionInfo(collectionName(projectId)).catch(async error => {
+      await releaseProjectLock(resolvedPath, "watch", projectId);
+      throw error;
+    });
+    if (info === null) {
+      await releaseProjectLock(resolvedPath, "watch", projectId);
+      return false;
+    }
+  }
 
   try {
+    // Replaceable, not built once: the filter's rules are read off the tree —
+    // nested .gitignore files, and the markers a Python or conda environment is
+    // recognised by — and the tree changes under a watcher. It is rebuilt after
+    // each successful or partially repaired update so the events that follow
+    // reflect the current rules. A marker appearing or vanishing schedules
+    // that update in the first place (see the event filter below).
+    let ig = createIgnoreFilter(resolvedPath);
+    const ignoreGlobs = buildIgnoreGlobs();
+
+    // While an update runs, `ig` is the state the tree had when it started, and
+    // an environment event arriving in that window cannot be judged against it.
+    // Remember every update request instead of starting a competing update: the
+    // index lock makes that competing call a no-op, and it could otherwise clear
+    // the environment event that requires reconciliation. Exactly one update is
+    // scheduled after the active one finishes (review finding).
+    let watcherActive = true;
+    let updateRunning = false;
+    let updateRequestedWhileRunning = false;
+
+    // Reset error count
+    watcherErrorCounts.set(resolvedPath, 0);
+
+    let extensionLanguageMap: Map<string, string> | null = null;
+
     const scheduleUpdate = () => {
       if (!watcherActive) return;
       if (updateRunning) {
@@ -495,7 +510,8 @@ export async function startWatching(
       },
     );
 
-    const subscription: AsyncSubscription = {
+    const subscription = {
+      projectId,
       unsubscribe: async () => {
         // Invalidate this closure before awaiting the native unsubscribe. An
         // active update may finish during that await and must not schedule a
@@ -512,7 +528,7 @@ export async function startWatching(
     return true;
   } catch (err) {
     // Release lock if subscription failed
-    await releaseProjectLock(resolvedPath, "watch");
+    await releaseProjectLock(resolvedPath, "watch", projectId);
     const message = err instanceof Error ? err.message : String(err);
     logger.error("Failed to start file watcher", { projectPath: resolvedPath, error: message });
     onProgress?.(`Failed to start watching ${resolvedPath}: ${message}`);
@@ -530,7 +546,7 @@ export async function startWatchingAutomatically(
   onProgress?: (message: string) => void,
 ): Promise<boolean> {
   if (getWatcherMode() !== "auto") return false;
-  return startWatching(projectPath, onProgress);
+  return startWatching(projectPath, onProgress, true);
 }
 
 /** Keep automatic refresh available when only individual file repairs are pending. */
@@ -566,7 +582,7 @@ export async function stopWatching(projectPath: string): Promise<void> {
       debounceTimers.delete(resolvedPath);
     }
 
-    await releaseProjectLock(resolvedPath, "watch");
+    await releaseProjectLock(resolvedPath, "watch", subscription.projectId);
     logger.info("File watcher stopped", { projectPath: resolvedPath });
   }
 }
@@ -584,8 +600,12 @@ export function isWatching(projectPath: string): boolean {
 }
 
 /** Get list of currently watched project paths */
-export function getWatchedProjects(): string[] {
-  return Array.from(subscriptions.keys());
+export function getWatchedProjects(projectId?: string): string[] {
+  const paths: string[] = [];
+  for (const [projectPath, subscription] of subscriptions) {
+    if (projectId === undefined || subscription.projectId === projectId) paths.push(projectPath);
+  }
+  return paths;
 }
 
 /**
@@ -659,7 +679,7 @@ export function ensureWatcherStarted(projectPath: string): void {
       if (subscriptions.has(resolvedPath)) return;
       if (isIndexingInProgress(resolvedPath)) return;
 
-      const started = await startWatching(resolvedPath);
+      const started = await startWatchingAutomatically(resolvedPath);
       if (started) {
         logger.info("Auto-started file watcher on tool use", { projectPath: resolvedPath });
       } else if (!subscriptions.has(resolvedPath)) {

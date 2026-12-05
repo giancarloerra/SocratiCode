@@ -2364,16 +2364,17 @@ export async function updateProjectIndex(
 }
 
 /** Remove an entire project index */
-export async function removeProjectIndex(projectPath: string): Promise<void> {
+export async function removeProjectIndex(
+  projectPath: string, projectId = projectIdFromPath(path.resolve(projectPath)), beforeDelete?: () => void,
+): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
-  const projectId = projectIdFromPath(resolvedPath);
   const collection = collectionName(projectId);
+  beforeDelete?.();
   await deleteCollection(collection);
-  await deleteProjectMetadata(collection);
-  // Also remove the code graph
-  await removeGraph(resolvedPath);
-  // Also remove context artifacts (if any)
-  await removeAllArtifacts(resolvedPath);
+  beforeDelete?.();
+  await deleteProjectMetadata(collection, beforeDelete);
+  await removeGraph(resolvedPath, projectId, beforeDelete);
+  await removeAllArtifacts(resolvedPath, projectId, beforeDelete);
   invalidateProjectHashesForIdentity(projectId);
 }
 

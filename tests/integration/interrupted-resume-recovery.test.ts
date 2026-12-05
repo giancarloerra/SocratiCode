@@ -52,12 +52,14 @@ const { collectionName, contextCollectionName, graphCollectionName, projectIdFro
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
 const { getLastCompleted, hashContent, indexProject, isIndexingInProgress, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
-const { isWatching, stopWatching, withRepairWatcher } = await import("../../src/services/watcher.js");
+const { isWatching, startWatchingAutomatically, stopWatching, withRepairWatcher } = await import("../../src/services/watcher.js");
 const { handleIndexTool } = await import("../../src/tools/index-tools.js");
 const { gitRefreshTarget, readGitState } = await import("../../src/services/git-state.js");
 const { git } = await import("../helpers/git.js");
 const {
+  deleteContextMetadata,
   deleteFileChunks,
+  deleteGraphData,
   deleteProjectMetadata,
   getClient,
   getCollectionInfo,
@@ -1071,6 +1073,143 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         expect(await loadIndexingStatus(collection)).toBe("completed");
       }, { interval: 250, timeout: 30_000 });
     } finally {
+      await stopWatching(project);
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("propagates lost deletion ownership without removing any metadata points", async () => {
+    const { ReclamationBarrierError } = await import("../../src/services/reclamation-barrier.js");
+    const id = projectIdFromPath(root);
+    const lost = new ReclamationBarrierError(id, "lost during removal");
+    const assertOwned = () => { throw lost; };
+    const deletion = vi.spyOn(getClient(), "delete");
+    try {
+      await expect(deleteProjectMetadata(collectionName(id), assertOwned)).rejects.toBe(lost);
+      await expect(deleteGraphData(graphCollectionName(id), assertOwned)).rejects.toBe(lost);
+      await expect(deleteContextMetadata(contextCollectionName(id), assertOwned)).rejects.toBe(lost);
+      expect(deletion).not.toHaveBeenCalled();
+    } finally {
+      deletion.mockRestore();
+    }
+  });
+
+  it("drains an automatic watcher still registering its native subscription before removal", async () => {
+    const project = path.join(await fsp.realpath(root), "registering");
+    await writeFiles(project, { "file.txt": "source" });
+    await indexProject(project);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const projectId = projectIdFromPath(project);
+    const collection = collectionName(projectId);
+    const { isReclamationBarrierHeld } = await import("../../src/services/reclamation-barrier.js");
+    const client = getClient();
+    const getInfo = client.getCollection.bind(client);
+    let releaseLookup!: () => void;
+    const gate = new Promise<void>(resolve => { releaseLookup = resolve; });
+    let checking = false;
+    const lookup = vi.spyOn(client, "getCollection").mockImplementation(async (...args) => {
+      if (args[0] === collection && !checking) {
+        checking = true;
+        await gate;
+      }
+      return getInfo(...args);
+    });
+    try {
+      const start = startWatchingAutomatically(project);
+      await vi.waitFor(() => expect(checking).toBe(true), { timeout: 10_000 });
+      const remove = handleIndexTool("codebase_remove", { projectPath: project });
+      await vi.waitFor(() => expect(isReclamationBarrierHeld(projectId)).toBe(true), { timeout: 10_000 });
+      releaseLookup();
+      await start;
+      expect(await remove).toContain("Removed index");
+      expect(await getCollectionInfo(collection)).toBeNull();
+      expect(isWatching(project)).toBe(false);
+    } finally {
+      releaseLookup();
+      lookup.mockRestore();
+      await stopWatching(project);
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it("stops a watcher registered through a second checkout of the removed identity", async () => {
+    const first = path.join(await fsp.realpath(root), "first");
+    const second = path.join(await fsp.realpath(root), "second");
+    process.env.SOCRATICODE_PROJECT_ID = projectIdFromPath(first);
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const collection = collectionName(process.env.SOCRATICODE_PROJECT_ID);
+    try {
+      await writeFiles(first, { "shared.txt": "first checkout" });
+      await writeFiles(second, { "shared.txt": "second checkout" });
+      await handleIndexTool("codebase_update", { projectPath: first });
+      expect(isWatching(first)).toBe(true);
+      expect(await handleIndexTool("codebase_remove", { projectPath: second })).toContain("Removed index");
+      expect(isWatching(first)).toBe(false);
+      expect(await getCollectionInfo(collection)).toBeNull();
+    } finally {
+      await stopWatching(first);
+      await cleanupTestCollections(second);
+    }
+  });
+
+  it.each(["during", "after"])("keeps a removed index absent when the repair watcher tries to start %s deletion", async timing => {
+    const project = path.join(await fsp.realpath(root), "remove-repair");
+    const { collection } = await seedMixedFile(project, "tracked source");
+    process.env.SOCRATICODE_WATCHER = "auto";
+    const locks = await import("../../src/services/lock.js");
+    const release = locks.releaseProjectLock;
+    let resumeFailure!: () => void;
+    const failureGate = new Promise<void>(resolve => { resumeFailure = resolve; });
+    let indexReleased = false;
+    const releasing = vi.spyOn(locks, "releaseProjectLock").mockImplementation(async (...args) => {
+      await release(...args);
+      if (args[0] === project && args[1] === "index" && !indexReleased) {
+        indexReleased = true;
+        await failureGate;
+      }
+    });
+    let resumeDelete!: () => void;
+    const deleteGate = new Promise<void>(resolve => { resumeDelete = resolve; });
+    const client = getClient();
+    const drop = client.deleteCollection.bind(client);
+    let deleting = false;
+    const deletion = vi.spyOn(client, "deleteCollection").mockImplementation(async (...args) => {
+      if (args[0] === collection) {
+        deleting = true;
+        await deleteGate;
+      }
+      return drop(...args);
+    });
+    const read = fsp.readFile.bind(fsp);
+    const blocked = vi.spyOn(fsp, "readFile").mockImplementation((file, ...args) => {
+      if (String(file) === path.join(project, "changed.txt")) return Promise.reject(new Error("pending source unreadable"));
+      return read(file, ...args);
+    });
+    try {
+      const update = expect(handleIndexTool("codebase_update", { projectPath: project })).rejects.toThrow(/pending source unreadable/);
+      await vi.waitFor(() => expect(indexReleased).toBe(true), { timeout: 10_000 });
+      const removal = handleIndexTool("codebase_remove", { projectPath: project });
+      await vi.waitFor(() => expect(deleting).toBe(true), { timeout: 10_000 });
+      if (timing === "during") {
+        resumeFailure();
+        await update;
+      }
+      resumeDelete();
+      expect(await removal).toContain("Removed index");
+      resumeFailure();
+      await update;
+      blocked.mockRestore();
+      await fsp.writeFile(path.join(project, "changed.txt"), "a change after removal");
+      // Give the real native watcher time to debounce and process this edit.
+      await new Promise(resolve => setTimeout(resolve, 3500));
+      expect(await getCollectionInfo(collection)).toBeNull();
+      expect(isWatching(project)).toBe(false);
+    } finally {
+      resumeFailure();
+      resumeDelete();
+      releasing.mockRestore();
+      deletion.mockRestore();
+      blocked.mockRestore();
       await stopWatching(project);
       await cleanupTestCollections(project);
     }

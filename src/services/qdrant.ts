@@ -21,6 +21,7 @@ import {
 import { automaticCleanupEnabled, captureLocalIndexOwnership, parseLocalIndexOwnership } from "./local-index-ownership.js";
 import { logger } from "./logger.js";
 import { ensureQdrantClientCompatibility } from "./qdrant-client-compat.js";
+import { ReclamationBarrierError } from "./reclamation-barrier.js";
 
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 500;
@@ -1801,14 +1802,16 @@ export async function loadIndexingStatus(collName: string, layouts?: Map<string,
 
 /** Delete project metadata.
  * Errors are logged but not propagated (best-effort deletion). */
-export async function deleteProjectMetadata(collName: string): Promise<void> {
+export async function deleteProjectMetadata(collName: string, beforeDelete?: () => void): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(collName);
     logger.warn("Deleting project metadata", { collName });
+    beforeDelete?.();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
+    if (beforeDelete && err instanceof ReclamationBarrierError) throw err;
     logger.warn("deleteProjectMetadata failed (ignored)", {
       collName,
       error: err instanceof Error ? err.message : String(err),
@@ -1980,14 +1983,16 @@ export async function loadGraphInputs(graphCollName: string): Promise<GraphInput
 
 /** Delete graph data from metadata.
  * Errors are logged but not propagated (best-effort deletion). */
-export async function deleteGraphData(graphCollName: string): Promise<void> {
+export async function deleteGraphData(graphCollName: string, beforeDelete?: () => void): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(graphCollName);
     logger.warn("Deleting graph data", { graphCollName });
+    beforeDelete?.();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
+    if (beforeDelete && err instanceof ReclamationBarrierError) throw err;
     logger.warn("deleteGraphData failed (ignored)", {
       graphCollName,
       error: err instanceof Error ? err.message : String(err),
@@ -2110,14 +2115,16 @@ export async function getContextMetadata(contextCollName: string): Promise<{
 
 /** Delete context artifact metadata.
  * Errors are logged but not propagated (best-effort deletion). */
-export async function deleteContextMetadata(contextCollName: string): Promise<void> {
+export async function deleteContextMetadata(contextCollName: string, beforeDelete?: () => void): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(contextCollName);
     logger.warn("Deleting context metadata", { contextCollName });
+    beforeDelete?.();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
+    if (beforeDelete && err instanceof ReclamationBarrierError) throw err;
     logger.warn("deleteContextMetadata failed (ignored)", {
       contextCollName,
       error: err instanceof Error ? err.message : String(err),

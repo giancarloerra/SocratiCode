@@ -967,13 +967,15 @@ export async function searchArtifacts(
 /**
  * Remove all context artifacts for a project.
  */
-export async function removeAllArtifacts(projectPath: string): Promise<void> {
+export async function removeAllArtifacts(
+  projectPath: string, projectId = projectIdFromPath(path.resolve(projectPath)), beforeDelete?: () => void,
+): Promise<void> {
   const resolvedProject = path.resolve(projectPath);
-  const projectId = projectIdFromPath(resolvedProject);
   const collection = contextCollectionName(projectId);
 
+  beforeDelete?.();
   await deleteCollection(collection);
-  await deleteContextMetadata(collection);
+  await deleteContextMetadata(collection, beforeDelete);
 
   logger.info("Removed all context artifacts", { projectPath: resolvedProject });
 }

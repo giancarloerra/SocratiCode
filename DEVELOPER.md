@@ -1172,11 +1172,12 @@ Parameters:
 Returns: Confirmation message
 
 Behaviour:
-  1. Stops the file watcher (if active) to prevent updates on a deleted index.
-  2. Cancels any in-progress indexing or incremental update and waits for it to
-     drain (up to 30 s timeout — proceeds anyway if it does not stop in time).
-  3. Waits for any in-flight code graph build to finish.
-  4. Deletes the vector collection, graph, context artifacts, and metadata.
+  1. Blocks new writers for the project identity on this host and stops its watchers.
+  2. Requests cancellation of in-process indexing and waits up to five minutes for it to drain.
+  3. Waits for an in-flight graph build, then takes exclusive ownership of all four writer locks.
+     A busy lock or a drain timeout leaves the index in place and reports the reason.
+  4. Removes the code, graph, context and metadata for that identity and releases the locks.
+     Delayed automatic watcher starts check that the index still exists before subscribing.
 ```
 
 #### `codebase_watch`

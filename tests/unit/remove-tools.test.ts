@@ -167,11 +167,15 @@ const mockBarrierRelease = vi.fn(async () => {});
 const mockBarrierCompromised = vi.fn(() => false);
 type FakeBarrier = { isCompromised: () => boolean; release: () => Promise<void> };
 const fakeBarrier = (): FakeBarrier => ({ isCompromised: mockBarrierCompromised, release: mockBarrierRelease });
-const mockAcquireReclamationBarrier = vi.fn(async (_identity: string): Promise<FakeBarrier | null> => fakeBarrier());
+const mockAcquireReclamationBarrier = vi.fn(async (_identity: string, drain?: () => Promise<boolean>): Promise<FakeBarrier | null> => {
+  if (drain && !await drain()) return null;
+  return fakeBarrier();
+});
 const mockDropSymbolGraphCache = vi.fn((_identity: string) => {});
 
 vi.mock("../../src/services/reclamation-barrier.js", () => ({
-  acquireReclamationBarrier: (...args: unknown[]) => mockAcquireReclamationBarrier(...(args as [string])),
+  ReclamationBarrierError: class extends Error {},
+  acquireReclamationBarrier: (...args: Parameters<typeof mockAcquireReclamationBarrier>) => mockAcquireReclamationBarrier(...args),
   WRITER_OPERATIONS: ["index", "watch", "graph", "context"],
 }));
 
@@ -339,6 +343,14 @@ describe("codebase_remove — stops all in-flight operations before deleting", (
     expect(mockRemoveProjectIndex).toHaveBeenCalledOnce();
     expect(mockRequestCancellation).not.toHaveBeenCalled();
     expect(mockAwaitGraphBuild).not.toHaveBeenCalled();
+  });
+
+  it("keeps the index when another writer or removal owns the deletion lock", async () => {
+    mockAcquireReclamationBarrier.mockResolvedValueOnce(null);
+    const result = await handleIndexTool("codebase_remove", { projectPath: TEST_PATH });
+    expect(result).toContain("Cannot remove index");
+    expect(mockRemoveProjectIndex).not.toHaveBeenCalled();
+    expect(mockTerminateLockHolder).not.toHaveBeenCalled();
   });
 
   it("stops the watcher before removing", async () => {
