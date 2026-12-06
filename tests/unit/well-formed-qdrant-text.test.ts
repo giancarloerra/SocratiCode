@@ -109,6 +109,25 @@ describe("legacy truncation", () => {
     expect(chunks[0].content).toBe(BEFORE_EMOJI);
   });
 
+  it("emits the stored text when a legacy minified boundary splits a surrogate pair", async () => {
+    const { chunkFileContent } = await import("../../src/services/indexer.js");
+    // One long line with no boundary character: the legacy scan splits at the cap,
+    // between the two halves of the emoji.
+    const split = `${"a".repeat(599)}😀${"b".repeat(1000)}`;
+    const ascii = `${"a".repeat(599)}xy${"b".repeat(1000)}`;
+    const options = { maxChunkChars: 600, indexFormatVersion: 1 };
+    const chunks = chunkFileContent("/p/bundle.js", "bundle.js", split, options);
+    const layout = chunkFileContent("/p/bundle.js", "bundle.js", ascii, options);
+
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks[0].content.endsWith("�")).toBe(true);
+    expect(chunks[1].content.startsWith("�")).toBe(true);
+    for (const c of chunks) expect(hasLoneSurrogate(c.content)).toBe(false);
+    // Same boundaries, ids and line ranges as a layout without the pair.
+    expect(chunks.map(({ id, startLine, endLine, content }) => ({ id, startLine, endLine, length: content.length })))
+      .toEqual(layout.map(({ id, startLine, endLine, content }) => ({ id, startLine, endLine, length: content.length })));
+  });
+
   it("does not leave a surrogate half at the end of a truncated artifact chunk", async () => {
     const { chunkArtifactContent } = await import("../../src/services/context-artifacts.js");
     const chunks = chunkArtifactContent(SPLIT_AT_CAP, "notes", "notes.md", 2000, 1);

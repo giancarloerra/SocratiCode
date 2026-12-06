@@ -1343,6 +1343,54 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it("prunes an obsolete format-1 chunk when a minified boundary splits a surrogate pair", async () => {
+    const project = path.join(root, "legacy-surrogate-boundary");
+    const file = "bundle.js";
+    // One long line with no boundary character: the legacy chunker cuts at the
+    // 600-char cap, between the halves of the emoji, and Qdrant stores U+FFFD.
+    const current = `${"a".repeat(599)}😀${"b".repeat(1000)}`;
+    const older = `${current}${"c".repeat(1200)}`;
+    const collection = collectionName(projectIdFromPath(project));
+    const client = getClient();
+    const points = async () => (await client.scroll(collection, {
+      filter: { must: [{ key: "relativePath", match: { value: file } }] },
+      with_payload: true, with_vector: true, limit: 100,
+    })).points;
+    try {
+      await writeFiles(project, { "keep.txt": "keep" });
+      await indexProject(project);
+      const profile = await loadProjectEffectiveProfile(collection);
+      const hashes = await loadProjectHashes(collection);
+      if (!profile || !hashes) throw new Error("Missing fixture metadata");
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", {
+        ...profile, indexFormatVersion: 1, maxChunkChars: 600,
+      });
+      await writeFiles(project, { [file]: older });
+      await updateProjectIndex(project);
+      const old = await points();
+      await writeFiles(project, { [file]: current });
+      await updateProjectIndex(project);
+      const stored = await points();
+      expect(stored.length).toBeGreaterThan(1);
+      const texts = stored.map(point => String(point.payload?.content));
+      expect(texts.some(text => text.endsWith("�"))).toBe(true);
+      expect(texts.some(text => text.startsWith("�"))).toBe(true);
+      const obsolete = old.find(point => !stored.some(({ id }) => id === point.id));
+      if (!obsolete?.vector) throw new Error("Expected an obsolete tail chunk");
+
+      // The obsolete revision returns beside the current points and manifest.
+      await client.upsert(collection, { wait: true, points: [{ id: obsolete.id, vector: obsolete.vector, payload: obsolete.payload }] });
+      expect(await points()).toHaveLength(stored.length + 1);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent(current));
+
+      await updateProjectIndex(project);
+      expect(await points()).toEqual(stored);
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it("leaves a healthy HEEx file alone when template regions share a stored point ID", async () => {
     const project = path.join(root, "same-line-regions");
     const file = "view.heex";
