@@ -274,22 +274,70 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     await client.upsert(collection, { wait: true, points: [{ id: stale.id, vector: stale.vector, payload: stale.payload }] });
     expect(await points("changed.txt")).toHaveLength(current.length + 1);
     expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent(currentText));
-    return { collection, points, current, kept };
+    const restorePreviousCheckpoint = async () => {
+      const hashes = await loadProjectHashes(collection);
+      const profile = await loadProjectEffectiveProfile(collection);
+      if (!hashes || !profile) throw new Error("Fixture checkpoint missing");
+      // A replacement interrupted before its checkpoint still has the older source hash.
+      hashes.set("changed.txt", hashContent(oldText));
+      await saveProjectMetadata(collection, project, hashes.size, hashes.size, hashes, "in-progress", profile);
+    };
+    return { collection, points, current, kept, restorePreviousCheckpoint };
   }
 
-  it.each([indexProject, updateProjectIndex])("repairs mixed chunks with current metadata through %p", async (run) => {
+  it.each([indexProject, updateProjectIndex])("prunes mixed chunks with current metadata without rewriting points through %p", async (run) => {
     const project = path.join(root, "mixed");
     try {
-      const { points, current, kept } = await seedMixedFile(project, "One current line.\n");
+      const { collection, points, current, kept } = await seedMixedFile(project, "One current line.\n");
       expect(current).toHaveLength(1);
       const embed = vi.mocked(generateEmbeddings);
       embed.mockClear();
-      await run(project);
-      expect(await points("changed.txt")).toEqual(current);
-      expect(await points("kept.txt")).toEqual(kept);
-      expect(embed.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
-      expect(await updateProjectIndex(project)).toMatchObject({ added: 0, updated: 0, removed: 0, chunksCreated: 0 });
-      expect(embed.mock.calls.flatMap(([texts]) => texts)).toHaveLength(1);
+      const upsert = vi.spyOn(getClient(), "upsert");
+      try {
+        await run(project);
+        expect(await points("changed.txt")).toEqual(current);
+        expect(await points("kept.txt")).toEqual(kept);
+        expect(await updateProjectIndex(project)).toMatchObject({ added: 0, updated: 0, removed: 0, chunksCreated: 0 });
+        expect(upsert).not.toHaveBeenCalledWith(collection, expect.anything());
+        expect(embed).not.toHaveBeenCalled();
+      } finally {
+        upsert.mockRestore();
+      }
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([
+    [indexProject, false], [updateProjectIndex, false], [indexProject, true], [updateProjectIndex, true],
+  ] as const)("reports missing current chunks without writing data through %p, obsolete points present %s", async (run, keepObsolete) => {
+    const project = path.join(root, "missing-current");
+    const source = "current source";
+    try {
+      const { collection, points, current, kept } = await seedMixedFile(project, source);
+      expect(current).toHaveLength(1);
+      const client = getClient();
+      if (keepObsolete) await client.delete(collection, { points: current.map(point => point.id), wait: true });
+      else await deleteFileChunks(collection, "changed.txt", true);
+      const before = await points("changed.txt");
+      expect(before).toHaveLength(keepObsolete ? 1 : 0);
+      const checkpoint = await getProjectMetadata(collection);
+      const upsert = vi.spyOn(client, "upsert");
+      const deletion = vi.spyOn(client, "delete");
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          await expect(run(project)).rejects.toThrow(/changed\.txt.+missing.*current chunks/);
+          expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent(source));
+          expect(await getProjectMetadata(collection)).toEqual(checkpoint);
+          expect(await points("changed.txt")).toEqual(before);
+          expect(await points("kept.txt")).toEqual(kept);
+        }
+        expect(upsert).not.toHaveBeenCalledWith(collection, expect.anything());
+        expect(deletion).not.toHaveBeenCalledWith(collection, expect.anything());
+      } finally {
+        upsert.mockRestore();
+        deletion.mockRestore();
+      }
     } finally {
       await cleanupTestCollections(project);
     }
@@ -299,7 +347,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const project = path.join(root, "partial");
     try {
       const text = Array.from({ length: 110 }, (_, i) => `Current line ${i} contains replacement material.`).join("\n");
-      const { collection, points, current, kept } = await seedMixedFile(project, text);
+      const { collection, points, current, kept, restorePreviousCheckpoint } = await seedMixedFile(project, text);
+      await restorePreviousCheckpoint();
       expect(current.length).toBeGreaterThan(1);
       const qdrant = await import("../../src/services/qdrant.js");
       const write = qdrant.upsertPreEmbeddedChunks;
@@ -473,11 +522,10 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect((await getProjectMetadata(collection))?.filesIndexed).toBe(1);
       const manifest = await loadProjectHashes(collection);
       expect(manifest?.has("removed.txt")).toBe(false);
-      expect(manifest?.get("changed.txt")).toBeTruthy();
-      expect(manifest?.get("changed.txt")).not.toBe(hashContent(text));
+      expect(manifest?.get("changed.txt")).toBe(hashContent(text));
 
       await writeFiles(project, { "changed.txt": text });
-      expect(await updateProjectIndex(project)).toMatchObject({ updated: 1, chunksCreated: 1 });
+      expect(await updateProjectIndex(project)).toMatchObject({ updated: 1, chunksCreated: 0 });
       expect(await points("changed.txt")).toHaveLength(1);
       expect(await loadIndexingStatus(collection)).toBe("completed");
     } finally {
@@ -913,7 +961,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it("repairs a previously verified file when neither the point count nor the completed manifest changes", async () => {
+  it("reports a stale point at a current ID even if the count and completed manifest are unchanged", async () => {
     const project = path.join(root, "same-count");
     const collection = collectionName(projectIdFromPath(project));
     const file = "tracked.txt";
@@ -935,14 +983,16 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect((await points()).length).toBe(current.length);
       expect(await getProjectMetadata(collection)).toEqual(before);
       expect(await loadProjectHashes(collection)).toEqual(hashes);
-      expect(await updateProjectIndex(project)).toMatchObject({ added: 0, updated: 1 });
-      expect(await points()).toEqual(current);
+      const inconsistent = await points();
+      await expect(updateProjectIndex(project)).rejects.toThrow(/tracked\.txt.+missing current chunks/);
+      expect(await points()).toEqual(inconsistent);
+      expect(await getProjectMetadata(collection)).toEqual(before);
     } finally {
       await cleanupTestCollections(project);
     }
   });
 
-  it.each([indexProject, updateProjectIndex])("repairs same-hash point IDs on a tracked file through %p and leaves healthy vectors untouched", async run => {
+  it.each([indexProject, updateProjectIndex])("verifies current point IDs before pruning same-hash surplus through %p", async run => {
     const project = path.join(root, "wrong-layout");
     const collection = collectionName(projectIdFromPath(project));
     try {
@@ -970,11 +1020,14 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
           id: "00000000-0000-4000-8000-000000000099", vector: correct.vector,
           payload: { ...correct.payload, startLine: 99, content: "superseded excerpt" },
         }] });
-        expect((await points()).length).toBe(original.length);
+        const inconsistent = await points();
+        expect(inconsistent).toHaveLength(original.length);
         vi.mocked(generateEmbeddings).mockClear();
+        await expect(run(project)).rejects.toThrow(/tracked\.txt.+missing current chunks/);
+        expect(await points()).toEqual(inconsistent);
+        await client.upsert(collection, { wait: true, points: [{ id: correct.id, vector: correct.vector, payload: correct.payload }] });
         await run(project);
-        const inputs = vi.mocked(generateEmbeddings).mock.calls.flatMap(([texts]) => texts);
-        expect(inputs).toEqual([expect.stringContaining("current source")]);
+        expect(generateEmbeddings).not.toHaveBeenCalled();
         expect(await points()).toEqual(original);
         const proofs = new Map<string, string>();
         await loadIndexingStatus(collection, proofs);
@@ -1197,13 +1250,14 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it("keeps the repair pending when a delayed mark prevents an obsolete point from being deleted", async () => {
+  it("keeps the previous checkpoint when a delayed mark prevents an obsolete point from being deleted", async () => {
     const project = path.join(root, "late-repair-mark");
     const { collection, points, current } = await seedMixedFile(project, "current file");
     const old = (await points("changed.txt")).find(point => !current.some(p => p.id === point.id));
     if (!old) throw new Error("Expected an obsolete point");
     const client = getClient();
     const remove = client.delete.bind(client);
+    const checkpoint = await getProjectMetadata(collection);
     const overlap = vi.spyOn(client, "delete").mockImplementationOnce(async (name, request) => {
       // A mark submitted by the old owner arrives after the current owner's mark.
       await client.setPayload(name, {
@@ -1214,7 +1268,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     try {
       await expect(updateProjectIndex(project)).rejects.toThrow(/obsolete chunks remain/);
       expect(overlap).toHaveBeenCalledTimes(1);
-      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      expect(await getProjectMetadata(collection)).toEqual(checkpoint);
       expect((await points("changed.txt")).map(p => p.id)).toContain(old.id);
       await updateProjectIndex(project);
       expect(await points("changed.txt")).toEqual(current);
@@ -1243,6 +1297,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const project = path.join(root, "empty-repair-changed");
     const { collection, points } = await seedMixedFile(project, "");
     const before = await points("changed.txt");
+    const checkpoint = await getProjectMetadata(collection);
     const db = await import("../../src/services/qdrant.js");
     const prune = db.pruneSupersededFileChunks;
     const intercepted = vi.spyOn(db, "pruneSupersededFileChunks").mockImplementationOnce(async (...args) => {
@@ -1252,7 +1307,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     try {
       await expect(updateProjectIndex(project)).rejects.toThrow(/changed during repair/);
       expect(await points("changed.txt")).toEqual(before);
-      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      expect(await getProjectMetadata(collection)).toEqual(checkpoint);
       await updateProjectIndex(project);
       expect((await loadProjectHashes(collection))?.get("changed.txt")).toBe(hashContent("restored before pruning"));
       expect((await points("changed.txt")).map(p => p.payload?.content)).toEqual(["restored before pruning"]);
@@ -1462,7 +1517,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     git(project, "init", "-b", "main");
     git(project, "commit", "--allow-empty", "-m", "Fixture");
     try {
-      const { collection, points, current } = await seedMixedFile(project, "current source");
+      const { collection, points, current, restorePreviousCheckpoint } = await seedMixedFile(project, "current source");
+      await restorePreviousCheckpoint();
       const before = await points("changed.txt");
       const target = gitRefreshTarget(project, await readGitState(project), false);
       const client = getClient();
@@ -1498,7 +1554,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     const collection = collectionName(projectIdFromPath(project));
     const file = "changed.txt";
     try {
-      const { points } = await seedMixedFile(project, "current file");
+      const { points, restorePreviousCheckpoint } = await seedMixedFile(project, "current file");
+      await restorePreviousCheckpoint();
       await fsp.unlink(path.join(project, "kept.txt"));
       await deleteFileChunks(collection, "kept.txt", true);
       const before = await points(file);
