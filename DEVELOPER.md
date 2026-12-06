@@ -380,7 +380,7 @@ When `codebase_index` is called:
 5. FILE SCANNING & CHUNKING (parallel batches of 50 files)
    ├── Read file content (skip if > 5 MB or unreadable)
    ├── Hash content: SHA-256 → 16-char prefix
-   ├── Skip if hash matches existing (re-index mode)
+   ├── During re-indexing, skip when the file and stored chunks agree with the manifest
    ├── Chunk using three-tier strategy:
    │   ├── Minified/bundled (avg line length > 500): character-based chunking
    │   │   └── Splits at safe boundaries (newline, space, semicolon, comma)
@@ -466,16 +466,22 @@ When `codebase_update` is called:
 2. Enumerate current files on disk
    └── Same filtering as full index (extensions, ignore rules)
 
-3. Compare against in-memory hash map
-   ├── File hash matches → skip (unchanged)
-   ├── File hash differs → delete old chunks, re-chunk, re-embed, upsert
-   ├── File not in hash map → new file, chunk, embed, upsert
-   └── Hash map entry not on disk → deleted file, remove chunks
+3. Compare each file with the persisted hash and stored chunks
+   ├── File, manifest and stored chunk hashes agree → skip
+   ├── Changed file or inconsistent chunks → replace that file’s chunks
+   ├── New file → chunk, embed and upsert
+   └── Previously tracked file no longer on disk → remove its chunks
 
 4. Return delta: { added, updated, removed, chunksCreated, cancelled }
 ```
 
-> **Note**: File content hashes are persisted in Qdrant after each batch. On server restart, hashes are loaded from Qdrant on first use, so incremental updates remain truly incremental across restarts.
+Each writer reloads the persisted file hashes after acquiring the index lock. For an existing index, it scans Qdrant in pages of 1,000 points, requesting point IDs, relative paths and file hashes. A per-file fingerprint lets subsequent updates reuse the expected chunk IDs when the source, chunker version and stored IDs agree. The first update of an older index computes the expected IDs locally. Healthy files keep their vectors.
+
+When an unchanged file has inconsistent chunks, the writer checks the expected IDs, hashes and text. It prunes surplus points only when all current points are present. Older line-based points are kept when the complete stored layout matches the fallback chunker. A known incomplete file keeps its saved hash and existing points. Other files are updated before the incomplete file is reported.
+
+Before changing or removing a tracked file's points, the writer waits for Qdrant to apply its pending checkpoint. A retry can then restore an interrupted file even if it returns with its earlier content. An unexplained incomplete file keeps its ordinary file hash and expected layout. A newer package preserves older fingerprints separately when it cannot read the source. Those fingerprints can reveal missing points, and only the running package can record its verified layout.
+
+A repair marks the obsolete IDs in Qdrant and deletes only points still carrying that mark. Rewriting a point replaces its payload, so a delayed delete cannot remove the rewritten point. On a collection that forbids unindexed update filters, the repair creates a keyword index for the marker before using it. A checkpoint keeps interrupted replacements pending. If a file awaiting repair cannot be read, the writer preserves its stored points, processes the other files, and reports the error. Once the file is readable, an ordinary `codebase_update` retries it. Before replacing or pruning a file’s chunks, the writer rechecks the checkout and project identity.
 
 ---
 

@@ -257,6 +257,36 @@ describe("listCodebaseCollections metadata scroll", () => {
   }, 20_000);
 });
 
+describe("chunk hash reconciliation scroll", () => {
+  it("visits every hash for the same path across page boundaries without fetching vectors or chunk text", async () => {
+    metadataPoints = ["current", "current", "obsolete"].map((contentHash, id) => ({
+      id, payload: { relativePath: "changed.ts", contentHash, content: "chunk text" },
+    }));
+    const { listIndexedFilePaths } = await import("../../src/services/qdrant.js");
+    const visit = vi.fn();
+    expect(await listIndexedFilePaths("codebase_fixture", 2, visit)).toEqual(new Set(["changed.ts"]));
+    expect(visit.mock.calls).toEqual([["changed.ts", "current", 0], ["changed.ts", "current", 1], ["changed.ts", "obsolete", 2]]);
+    expect(scrollCalls).toHaveLength(2);
+    for (const call of scrollCalls) {
+      expect(call.with_payload).toEqual({ include: ["relativePath", "contentHash"] });
+      expect(call.with_vector).toBe(false);
+    }
+  });
+
+  it("rejects an incomplete scan before it can be used to decide which files to repair", async () => {
+    stallCursor = true;
+    const { listIndexedFilePaths } = await import("../../src/services/qdrant.js");
+    await expect(listIndexedFilePaths("codebase_fixture", 2, vi.fn())).rejects.toThrow("cursor did not advance");
+  });
+
+  it("preserves the paths already seen by a read-only listing if its cursor stalls", async () => {
+    metadataPoints = [{ id: 1, payload: { relativePath: "known.ts" } }];
+    stallCursor = true;
+    const { listIndexedFilePaths } = await import("../../src/services/qdrant.js");
+    expect(await listIndexedFilePaths("codebase_fixture", 2)).toEqual(new Set(["known.ts"]));
+  });
+});
+
 describe("project reclamation inventory", () => {
   it("reports absent and inaccessible paths without classifying either as stale", async () => {
     const gone = path.resolve("/gone/project");

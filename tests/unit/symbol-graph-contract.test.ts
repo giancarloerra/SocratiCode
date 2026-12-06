@@ -82,7 +82,7 @@ const clientInstance = {
   scroll: async (name: string) => {
     const coll = store.get(name) ?? new Map<string, StoredPoint>();
     return {
-      points: Array.from(coll.values()),
+      points: Array.from(coll.values()).sort((a, b) => String(a.id).localeCompare(String(b.id))),
       next_page_offset: null,
     };
   },
@@ -139,7 +139,7 @@ import { buildCodeGraph, rebuildGraph, shouldRebuildGraph } from "../../src/serv
 import { getImpactRadius, getSymbolContext } from "../../src/services/graph-impact.js";
 import type { GraphChangeSummary } from "../../src/services/graph-inputs.js";
 import { profileExtensionLanguageMap, resolveEffectiveIndexProfile } from "../../src/services/index-profile.js";
-import { getIndexableFiles, updateProjectIndex } from "../../src/services/indexer.js";
+import { chunkFileContent, getIndexableFiles, updateProjectIndex } from "../../src/services/indexer.js";
 import { getClient, loadGraphInputs, saveGraphData, saveProjectMetadata } from "../../src/services/qdrant.js";
 import { getSymbolGraphCache, resetSymbolGraphCacheRegistry } from "../../src/services/symbol-graph-cache.js";
 import { applyRemoval, updateChangedFilesSymbolGraph } from "../../src/services/symbol-graph-incremental.js";
@@ -434,7 +434,7 @@ describe("symbol-graph-contract (End-to-End Pipeline on Disk)", () => {
     const built = await buildCodeGraph(tmpDir);
     await seedPreFixSymbolGraph(built, "pre-fix-seed-generation");
 
-    // The already-indexed embedding state: one chunk point per fixture file
+    // The already-indexed embedding state: the actual chunk IDs of each fixture file
     // and metadata whose file hashes equal the files as they stand — the
     // "unchanged file hashes" half of the seed, so Phase 1 finds nothing to
     // do. Keys come from the updater's own enumeration so they match exactly
@@ -447,9 +447,13 @@ describe("symbol-graph-contract (End-to-End Pipeline on Disk)", () => {
     }
     expect(hashes.size).toBe(3);
     await saveProjectMetadata(collection, tmpDir, hashes.size, hashes.size, hashes, "completed", profile);
-    for (const rel of hashes.keys()) {
+    for (const [rel, contentHash] of hashes) {
+      const absolute = path.join(tmpDir, rel);
+      const chunks = chunkFileContent(absolute, rel, fs.readFileSync(absolute, "utf8"), {
+        maxChunkChars: profile.maxChunkChars, indexFormatVersion: profile.indexFormatVersion, extensionLanguageMap: profileExtensionLanguageMap(profile),
+      });
       await clientInstance.upsert(collection, {
-        points: [{ id: rel, vector: [0], payload: { relativePath: rel } }],
+        points: chunks.map(chunk => ({ id: chunk.id, vector: [0], payload: { relativePath: rel, contentHash } })),
       });
     }
 

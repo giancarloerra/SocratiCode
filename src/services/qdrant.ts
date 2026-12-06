@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { QdrantClient } from "@qdrant/js-client-rest";
-import { QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION } from "../constants.js";
+import { PENDING_CHUNK_REPAIR, QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION, STORED_ONLY_CHUNK_REPAIR } from "../constants.js";
 import type { ArtifactIndexState, CodeGraph, FileChunk, SearchResult } from "../types.js";
 import { getEmbeddingConfig } from "./embedding-config.js";
 import { generateEmbeddings, generateQueryEmbedding, prepareDocumentText } from "./embeddings.js";
@@ -25,14 +25,17 @@ import { ensureQdrantClientCompatibility } from "./qdrant-client-compat.js";
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 500;
 
-/** Retry an async operation with exponential backoff */
+/** Retry transport failures. A failed precondition bypasses retries and recovery. */
 async function withRetry<T>(
   operation: () => Promise<T>,
   label: string,
   maxRetries = MAX_RETRIES,
+  beforeAttempt?: () => Promise<void>,
+  onExhausted?: (error: unknown) => Promise<T>,
 ): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    if (beforeAttempt) await beforeAttempt();
     try {
       return await operation();
     } catch (err) {
@@ -46,6 +49,7 @@ async function withRetry<T>(
       }
     }
   }
+  if (onExhausted) return onExhausted(lastError);
   throw lastError;
 }
 
@@ -649,7 +653,7 @@ export async function removeProjectReclamationEntry(
 }
 
 /**
- * Scroll one payload field across an entire collection.
+ * Scroll selected payload fields across an entire collection.
  *
  * Enumeration has to be complete, because callers use it to decide what exists.
  * So this follows the cursor rather than taking the first page, retries a
@@ -657,40 +661,61 @@ export async function removeProjectReclamationEntry(
  * cursor ever fails to advance — an unbounded cursor loop cannot be caught,
  * since an infinite loop never throws.
  *
- * Only `field` is fetched. A point can carry a large payload — a project's
+ * Only the requested fields are fetched. A point can carry a large payload — a project's
  * entire path-to-hash map, in the metadata collection — so an unprojected read
  * scales with the stored data rather than with the number of points.
  */
-async function scrollPayloadField(
-  collName: string,
-  field: string,
-  label: string,
-  pageSize: number,
-  visit: (value: unknown) => void,
-): Promise<void> {
+async function* scrollPointPages(
+  collName: string, fields: string[] | false, label: string, pageSize: number, purpose: "list" | "repair",
+  relativePath?: string, canContinue?: () => boolean,
+) {
   const qdrant = getClient();
   let offset: string | number | Record<string, unknown> | undefined | null;
 
   do {
     const page = await withRetry(
-      () =>
-        qdrant.scroll(collName, {
-          limit: pageSize,
-          with_payload: { include: [field] },
-          with_vector: false,
-          ...(offset === undefined || offset === null ? {} : { offset }),
-        }),
+      async () => {
+        if (canContinue && !canContinue()) return null;
+        try {
+          return await qdrant.scroll(collName, {
+            limit: pageSize,
+            with_payload: fields === false ? false : { include: fields },
+            ...(relativePath === undefined ? {} : { filter: { must: [{ key: "relativePath", match: { value: relativePath } }] } }),
+            with_vector: false,
+            ...(offset === undefined || offset === null ? {} : { offset }),
+          });
+        } catch (error) {
+          if (canContinue && !canContinue()) return null;
+          throw error;
+        }
+      },
       label,
     );
-    for (const point of page.points) visit(point.payload?.[field]);
-
+    if (!page || (canContinue && !canContinue())) return;
     const next = page.next_page_offset;
-    if (next !== undefined && next !== null && JSON.stringify(next) === JSON.stringify(offset)) {
+    const stalled = next !== undefined && next !== null && JSON.stringify(next) === JSON.stringify(offset);
+    if (stalled && purpose === "repair") {
+      throw new Error(`${label}: cursor did not advance during scroll of ${collName}`);
+    }
+    yield page.points;
+    if (stalled) {
       logger.warn(`${label}: cursor did not advance, stopping`, { collName });
-      break;
+      return;
     }
     offset = next;
   } while (offset !== undefined && offset !== null);
+}
+
+async function scrollPayloadFields(
+  collName: string,
+  fields: string[],
+  label: string,
+  pageSize: number,
+  visit: (payload: Record<string, unknown> | null | undefined) => void,
+): Promise<void> {
+  for await (const points of scrollPointPages(collName, fields, label, pageSize, "list")) {
+    for (const point of points) visit(point.payload);
+  }
 }
 
 /** List all codebase, codegraph, and context artifact entries.
@@ -722,12 +747,13 @@ export async function listCodebaseCollections(): Promise<string[]> {
       // the hundredth point, and fetched every project's whole hash map to
       // read one string per point.
       const seen = new Set(result);
-      await scrollPayloadField(
+      await scrollPayloadFields(
         METADATA_COLLECTION,
-        "collectionName",
+        ["collectionName"],
         "listCodebaseCollections(metadata)",
         1000,
-        (value) => {
+        (payload) => {
+          const value = payload?.collectionName;
           // Narrow rather than cast: optional chaining guards null and
           // undefined, so a non-string here would have reached `.startsWith`
           // and thrown, taking out a read-only listing over one bad point.
@@ -817,7 +843,9 @@ const MAX_BM25_TEXT_CHARS = 32_000; // ~32KB
  * previous chunks deleted before this call, so recording it as indexed after a
  * partial failure strands it at zero chunks with a content hash that suppresses
  * every future re-index. Throwing leaves stored hashes and earlier checkpoints
- * untouched, so the next index or update retries the file naturally. */
+ * untouched, so the next index or update retries the file naturally.
+ * A caller with an index lock checks that same guard after the await and
+ * checkpoints only while it still owns the lock. */
 export async function upsertPreEmbeddedChunks(
   collectionName: string,
   points: Array<{
@@ -826,6 +854,8 @@ export async function upsertPreEmbeddedChunks(
     bm25Text: string;
     payload: Record<string, unknown>;
   }>,
+  ownsLock?: () => boolean,
+  verifySource?: () => Promise<void>,
 ): Promise<void> {
   if (points.length === 0) return;
 
@@ -846,46 +876,55 @@ export async function upsertPreEmbeddedChunks(
 
   let totalSkipped = 0;
   const skippedPaths = new Set<string>();
+  const verify = verifySource && (async () => {
+    if (!ownsLock || ownsLock()) await verifySource();
+  });
 
   // Upsert in batches of 100, with per-point fallback on failure
   for (let i = 0; i < namedPoints.length; i += 100) {
+    if (ownsLock && !ownsLock()) return;
     const batch = namedPoints.slice(i, i + 100);
     const batchLabel = `Qdrant upsert batch ${Math.floor(i / 100) + 1}`;
-    try {
-      await withRetry(
-        () => qdrant.upsert(collectionName, { points: batch }),
-        batchLabel,
-      );
-    } catch (batchErr) {
-      // Batch failed after retries — fall back to one-by-one to isolate the bad point(s)
-      logger.warn(`${batchLabel} failed, falling back to per-point upsert to isolate failures`, {
-        error: batchErr instanceof Error ? batchErr.message : String(batchErr),
-        pointCount: batch.length,
-      });
-      let skipped = 0;
-      for (const point of batch) {
-        try {
-          await qdrant.upsert(collectionName, { points: [point] });
-        } catch (pointErr) {
-          skipped++;
-          const filePath = point.payload?.relativePath ?? point.payload?.filePath ?? point.id;
-          // Record the owning file so the caller can leave its hash untouched
-          // and re-index it on the next pass.
-          if (typeof point.payload?.relativePath === "string") {
-            skippedPaths.add(point.payload.relativePath);
+    await withRetry(
+      async () => {
+        if (!ownsLock || ownsLock()) await qdrant.upsert(collectionName, { points: batch, wait: true });
+      },
+      batchLabel,
+      MAX_RETRIES,
+      verify,
+      async batchErr => {
+        // Batch failed after retries — fall back to one-by-one to isolate the bad point(s)
+        logger.warn(`${batchLabel} failed, falling back to per-point upsert to isolate failures`, {
+          error: batchErr instanceof Error ? batchErr.message : String(batchErr),
+          pointCount: batch.length,
+        });
+        let skipped = 0;
+        for (const point of batch) {
+          if (verify) await verify();
+          if (ownsLock && !ownsLock()) return;
+          try {
+            await qdrant.upsert(collectionName, { points: [point], wait: true });
+          } catch (pointErr) {
+            skipped++;
+            const filePath = point.payload?.relativePath ?? point.payload?.filePath ?? point.id;
+            // Record the owning file so the caller can leave its hash untouched
+            // and re-index it on the next pass.
+            if (typeof point.payload?.relativePath === "string") {
+              skippedPaths.add(point.payload.relativePath);
+            }
+            logger.warn(`Skipping point that failed upsert`, {
+              pointId: point.id,
+              filePath: String(filePath),
+              error: pointErr instanceof Error ? pointErr.message : String(pointErr),
+            });
           }
-          logger.warn(`Skipping point that failed upsert`, {
-            pointId: point.id,
-            filePath: String(filePath),
-            error: pointErr instanceof Error ? pointErr.message : String(pointErr),
-          });
         }
-      }
-      if (skipped > 0) {
-        logger.warn(`${batchLabel}: ${skipped}/${batch.length} points skipped due to errors`);
-      }
-      totalSkipped += skipped;
-    }
+        if (skipped > 0) {
+          logger.warn(`${batchLabel}: ${skipped}/${batch.length} points skipped due to errors`);
+        }
+        totalSkipped += skipped;
+      },
+    );
   }
 
   if (totalSkipped > 0) {
@@ -901,19 +940,159 @@ export async function upsertPreEmbeddedChunks(
   }
 }
 
-/** Delete a file's chunks, optionally waiting for application before reporting freshness. */
-export async function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion = false): Promise<void> {
+const PRUNE_TOKEN_FIELD = "socraticodePruneToken";
+
+/** Delete a file's chunks, optionally waiting for application before reporting freshness.
+ * A guarded call returns false if ownership is withdrawn before a request or retry. */
+export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion?: boolean): Promise<undefined>;
+export function deleteFileChunks(collectionName: string, relativePath: string, waitForCompletion: boolean, canDelete: () => boolean, verifySource?: () => Promise<void>): Promise<boolean>;
+export async function deleteFileChunks(
+  collectionName: string, relativePath: string, waitForCompletion = false, canDelete?: () => boolean, verifySource?: () => Promise<void>,
+): Promise<boolean | undefined> {
+  const deleted = await removeFilePoints(collectionName, relativePath, waitForCompletion, canDelete, verifySource);
+  return canDelete ? deleted : undefined;
+}
+
+async function removeFilePoints(
+  collectionName: string, relativePath: string, waitForCompletion: boolean,
+  canDelete?: () => boolean, verifySource?: () => Promise<void>, ids?: (string | number)[],
+): Promise<boolean> {
   const qdrant = getClient();
-  logger.info("Deleting file chunks", { collection: collectionName, relativePath });
-  await withRetry(
-    () => qdrant.delete(collectionName, {
-      ...(waitForCompletion ? { wait: true } : {}),
-      filter: {
-        must: [{ key: "relativePath", match: { value: relativePath } }],
-      },
-    }),
-    "Qdrant delete chunks",
-  );
+  logger.info(ids ? "Deleting superseded file chunks" : "Deleting file chunks", { collection: collectionName, relativePath });
+  // A changed checkout invalidates the census. Keep that failure outside
+  // the transport retry loop and recheck before retiring the manifest entry.
+  const verify = verifySource && (async () => {
+    if (!canDelete || canDelete()) await verifySource();
+  });
+  const must = [{ key: "relativePath", match: { value: relativePath } }, ...(ids ? [{ has_id: ids }] : [])];
+  const request = (label: string, write: () => Promise<unknown>) => withRetry(async () => {
+    if (canDelete && !canDelete()) return false;
+    try {
+      await write();
+    } catch (error) {
+      if (canDelete && !canDelete()) return false;
+      throw error;
+    }
+    return true;
+  }, label, MAX_RETRIES, verify);
+  // A later writer may reuse an obsolete ID, even with identical content.
+  // Upserting the point replaces its payload and revokes this cleanup request.
+  const token = ids && randomUUID();
+  if (token) {
+    const marked = await request("Mark obsolete file chunks", () => qdrant.setPayload(collectionName, {
+      wait: true, filter: { must }, payload: { [PRUNE_TOKEN_FIELD]: token },
+    }));
+    if (!marked) return false;
+  }
+  const deleted = await request("Qdrant delete chunks", () => qdrant.delete(collectionName, {
+    ...(waitForCompletion ? { wait: true } : {}),
+    filter: { must: token ? [...must, { key: PRUNE_TOKEN_FIELD, match: { value: token } }] : must },
+  }));
+  if (deleted && verify) await verify();
+  return deleted;
+}
+
+/** A deferred removal can lose its response after Qdrant has already applied it. */
+export async function hasFileChunks(collection: string, relativePath: string, canContinue: () => boolean): Promise<boolean> {
+  for await (const points of scrollPointPages(collection, false, "Check remaining file chunks", 1, "repair", relativePath, canContinue)) {
+    return points.length > 0;
+  }
+  return false;
+}
+
+interface RetainedChunks {
+  contentHash: string;
+  textById: ReadonlyMap<string, string>;
+}
+
+/** Prove an alternate layout contains exactly its expected points. */
+export async function matchesFileChunkLayout(
+  collection: string, relativePath: string, layout: RetainedChunks, canContinue: () => boolean,
+): Promise<boolean> {
+  const remaining = new Set(layout.textById.keys());
+  for await (const points of scrollPointPages(collection, ["contentHash", "content"],
+    "Verify existing file layout", 1000, "repair", relativePath, canContinue)) {
+    for (const point of points) {
+      const id = String(point.id);
+      if (!remaining.delete(id) || point.payload?.contentHash !== layout.contentHash ||
+        point.payload?.content !== layout.textById.get(id)) return false;
+    }
+  }
+  return canContinue() && remaining.size === 0;
+}
+
+export class MissingRetainedChunks extends Error {
+  constructor(relativePath: string, missing: number, total: number, readonly afterPrune: boolean) {
+    super(`Cannot repair ${relativePath}: missing current chunks (${missing} of ${total}).`);
+  }
+}
+
+async function verifyRetainedChunks(
+  collection: string, relativePath: string, currentIds: ReadonlySet<string>, canDelete: () => boolean,
+  afterPrune: boolean, retained?: RetainedChunks,
+): Promise<boolean> {
+  const missing = retained && new Set(currentIds);
+  for await (const points of scrollPointPages(collection, retained ? ["contentHash", "content"] : false,
+    "Verify remaining file chunks", 1000, "repair", relativePath, canDelete)) {
+    if (!canDelete()) return false;
+    for (const point of points) {
+      const id = String(point.id);
+      if (!currentIds.has(id)) {
+        if (afterPrune) throw new Error(`Cannot complete repair for ${relativePath}: obsolete chunks remain. Run an update to retry.`);
+      } else if (retained && point.payload?.contentHash === retained.contentHash &&
+        point.payload?.content === retained.textById.get(id)) {
+        missing?.delete(id);
+      }
+    }
+  }
+  if (!canDelete()) return false;
+  if (missing?.size) throw new MissingRetainedChunks(relativePath, missing.size, currentIds.size, afterPrune);
+  return true;
+}
+
+/** Retire old IDs after replacements were stored or while the full current set is already present. */
+export async function pruneSupersededFileChunks(
+  collection: string, relativePath: string, currentIds: ReadonlySet<string>,
+  canDelete: () => boolean, verifySource: () => Promise<void>, retained?: RetainedChunks,
+): Promise<boolean> {
+  if (!canDelete()) return false;
+  await verifySource();
+  if (retained && !await verifyRetainedChunks(collection, relativePath, currentIds, canDelete, false, retained)) {
+    return false;
+  }
+  let pruned = false;
+  for await (const points of scrollPointPages(collection, false, "List stored file chunk IDs", 1000, "repair", relativePath, canDelete)) {
+    if (!canDelete()) return false;
+    const ids = points.map(point => point.id).filter(id => !currentIds.has(String(id)));
+    if (ids.length === 0) continue;
+    if (!pruned) {
+      const configured = await withRetry(async () => {
+        if (!canDelete()) return false;
+        try {
+          const info = await getClient().getCollection(collection);
+          if (!canDelete()) return false;
+          const strict = info.config.strict_mode_config;
+          if (strict?.enabled && strict.unindexed_filtering_update === false && !info.payload_schema?.[PRUNE_TOKEN_FIELD]) {
+            await createPayloadIndexIfMissing(collection, PRUNE_TOKEN_FIELD);
+          }
+          return canDelete();
+        } catch (error) {
+          if (!canDelete()) return false;
+          throw error;
+        }
+      }, "Configure repair filter");
+      if (!configured) return false;
+    }
+    if (!await removeFilePoints(collection, relativePath, true, canDelete, verifySource, ids)) return false;
+    pruned = true;
+  }
+  // A delayed mark can invalidate a delete filter. Qdrant acknowledges a delete that matches zero points.
+  if ((pruned || retained) && !await verifyRetainedChunks(collection, relativePath, currentIds, canDelete, true, retained)) {
+    return false;
+  }
+  if (!canDelete()) return false;
+  await verifySource();
+  return canDelete();
 }
 
 /** Hybrid search: combines dense semantic search with BM25 lexical search via RRF fusion.
@@ -1286,23 +1465,25 @@ export async function searchChunksWithFilter(
  *
  * Pages through with `scroll` rather than `facet` deliberately — facet takes a
  * limit and offers no cursor, so it cannot enumerate a repository's worth of
- * paths reliably. Payload is narrowed to the one field and vectors are excluded,
- * so the cost is one small round trip per `pageSize` points.
+ * paths reliably. Reconciliation also needs the file hash on each point.
+ * Neither operation reads chunk text or vectors.
  */
 export async function listIndexedFilePaths(
   collName: string,
   pageSize = 1000,
+  visitChunkHash?: (relativePath: string, contentHash: unknown, id: string | number) => void,
 ): Promise<Set<string>> {
   const paths = new Set<string>();
-  await scrollPayloadField(
-    collName,
-    "relativePath",
-    `listIndexedFilePaths(${collName})`,
-    pageSize,
-    (value) => {
-      if (typeof value === "string") paths.add(value);
-    },
-  );
+  const fields = visitChunkHash ? ["relativePath", "contentHash"] : ["relativePath"];
+  for await (const points of scrollPointPages(collName, fields, `listIndexedFilePaths(${collName})`, pageSize, visitChunkHash ? "repair" : "list")) {
+    for (const point of points) {
+      const relativePath = point.payload?.relativePath;
+      if (typeof relativePath === "string") {
+        paths.add(relativePath);
+        visitChunkHash?.(relativePath, point.payload?.contentHash, point.id);
+      }
+    }
+  }
   return paths;
 }
 
@@ -1546,7 +1727,7 @@ function profileFromPayload(
   return parseEffectiveIndexProfile(parsed, kind);
 }
 
-/** Save project metadata and file hashes to Qdrant */
+/** Save project metadata and file hashes while the calling writer still owns its lock. */
 export async function saveProjectMetadata(
   collName: string,
   projectPath: string,
@@ -1555,18 +1736,37 @@ export async function saveProjectMetadata(
   fileHashes: Map<string, string>,
   indexingStatus: IndexingStatus,
   effectiveProfile: EffectiveIndexProfile,
+  ownsLock?: () => boolean,
+  expectedLayouts?: ReadonlyMap<string, string>,
+  previousLayouts?: ReadonlyMap<string, string>,
 ): Promise<void> {
+  if (ownsLock && !ownsLock()) return;
   await ensureMetadataCollection();
   const qdrant = getClient();
   const id = metadataPointId(collName);
   const ownership = await localOwnershipPayload(collName, projectPath);
 
-  const hashObj: Record<string, string> = {};
-  for (const [k, v] of fileHashes) {
-    hashObj[k] = v;
+  const hashObj: Record<string, string> = Object.create(null);
+  const layouts: Record<string, string> = Object.create(null);
+  const olderLayouts: Record<string, string> = Object.create(null);
+  const unclaimed: string[] = [];
+  for (const [file, hash] of fileHashes) {
+    if (hash === STORED_ONLY_CHUNK_REPAIR) {
+      // Earlier writers must not adopt an unclassified file for deletion.
+      unclaimed.push(file);
+    } else {
+      hashObj[file] = hash;
+      const proof = expectedLayouts?.get(file);
+      const older = previousLayouts?.get(file);
+      if (proof?.startsWith(`${hash}:`)) layouts[file] = proof;
+      else if (older?.startsWith(`${hash}:`)) olderLayouts[file] = older;
+    }
   }
 
+  // Ownership can change while the metadata and ownership records are read.
+  if (ownsLock && !ownsLock()) return;
   await qdrant.upsert(METADATA_COLLECTION, {
+    wait: true,
     points: [
       {
         id,
@@ -1578,6 +1778,10 @@ export async function saveProjectMetadata(
           filesTotal,
           filesIndexed,
           fileHashes: JSON.stringify(hashObj),
+          ...(unclaimed.length ? { pendingStoredOnly: unclaimed } : {}),
+          ...(expectedLayouts ? { chunkLayouts: JSON.stringify({ version: SOCRATICODE_VERSION, files: layouts,
+            ...(Object.keys(olderLayouts).length ? { previousFiles: olderLayouts } : {}),
+          }) } : {}),
           indexingStatus,
           effectiveIndexProfile: JSON.stringify(effectiveProfile),
           ...ownership,
@@ -1605,7 +1809,7 @@ export async function loadProjectEffectiveProfile(
  * Returns the hash map if found, null if the metadata point doesn't exist,
  * or throws on transient/unexpected errors so callers can distinguish
  * "no metadata" from "Qdrant unreachable". */
-export async function loadProjectHashes(collName: string): Promise<Map<string, string> | null> {
+export async function loadProjectHashes(collName: string, includePendingStoredOnly = false): Promise<Map<string, string> | null> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
@@ -1622,7 +1826,16 @@ export async function loadProjectHashes(collName: string): Promise<Map<string, s
     if (!payload?.fileHashes) return null;
 
     const hashObj = JSON.parse(payload.fileHashes as string) as Record<string, string>;
-    return new Map(Object.entries(hashObj));
+    const result = new Map(Object.entries(hashObj));
+    if (includePendingStoredOnly && payload.pendingStoredOnly !== undefined) {
+      if (!Array.isArray(payload.pendingStoredOnly) || !payload.pendingStoredOnly.every(file => typeof file === "string")) {
+        throw new Error("Invalid pendingStoredOnly paths in project metadata");
+      }
+      for (const file of payload.pendingStoredOnly) {
+        if (!result.has(file)) result.set(file, STORED_ONLY_CHUNK_REPAIR);
+      }
+    }
+    return result;
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status =
@@ -1630,6 +1843,14 @@ export async function loadProjectHashes(collName: string): Promise<Map<string, s
     logger.warn("loadProjectHashes failed (propagating)", { collName, error: message, status });
     throw wrapQdrantError("loadProjectHashes", { collName }, err);
   }
+}
+
+// Older writers can mark a run complete while retaining a pending hash for
+// an unreadable file. Check the values only when the serialized map mentions it.
+function statusWithPendingRepairs(status: IndexingStatus, hashes: unknown, unclaimed: unknown): IndexingStatus {
+  if (status === "completed" && Array.isArray(unclaimed) && unclaimed.length) return "in-progress";
+  if (status !== "completed" || typeof hashes !== "string" || !hashes.includes(PENDING_CHUNK_REPAIR)) return status;
+  return Object.values(JSON.parse(hashes)).includes(PENDING_CHUNK_REPAIR) ? "in-progress" : status;
 }
 
 /** Get project metadata (for list display).
@@ -1643,7 +1864,7 @@ export async function getProjectMetadata(collName: string): Promise<ProjectMetad
       lastIndexedAt: payload?.lastIndexedAt as string,
       filesTotal: (payload?.filesTotal as number) ?? (payload?.filesIndexed as number) ?? 0,
       filesIndexed: (payload?.filesIndexed as number) ?? 0,
-      indexingStatus: (payload?.indexingStatus as IndexingStatus) ?? "completed",
+      indexingStatus: statusWithPendingRepairs((payload.indexingStatus as IndexingStatus) ?? "completed", payload.fileHashes, payload.pendingStoredOnly),
       effectiveProfile: profileFromPayload(
         payload as Record<string, unknown> | undefined,
         "code",
@@ -1672,19 +1893,35 @@ export async function getProjectMetadata(collName: string): Promise<ProjectMetad
  * Transport, parsing and validation failures propagate, so the caller aborts
  * rather than guessing.
  */
-export async function loadIndexingStatus(collName: string): Promise<IndexingStatus | null> {
+export async function loadIndexingStatus(
+  collName: string, layouts?: Map<string, string>, previousLayouts?: Map<string, string>,
+): Promise<IndexingStatus | null> {
   const payload = await loadMetadataPayloadReadOnly(collName);
   if (payload === null) return null;
 
-  const status = payload.indexingStatus;
-  // Absent on records written before the field existed; those were complete.
-  if (status === undefined || status === null) return "completed";
-  if (status === "in-progress" || status === "completed") return status;
+  if ((layouts || previousLayouts) && payload.chunkLayouts !== undefined) {
+    const stored = JSON.parse(payload.chunkLayouts as string);
+    if (!stored || typeof stored.version !== "string") throw new Error("Invalid chunkLayouts metadata");
+    const destination = stored.version === SOCRATICODE_VERSION ? layouts : previousLayouts;
+    if (destination) readLayoutFingerprints(stored.files, destination);
+    if (previousLayouts && stored.previousFiles !== undefined) readLayoutFingerprints(stored.previousFiles, previousLayouts);
+  }
+  // Records written before the status field existed were complete.
+  const status = payload.indexingStatus ?? "completed";
+  if (status === "in-progress" || status === "completed") return statusWithPendingRepairs(status, payload.fileHashes, payload.pendingStoredOnly);
 
   throw new Error(
     `Unrecognised indexingStatus ${JSON.stringify(status)} in metadata for ${collName}. ` +
       "Refusing to guess whether the last run completed.",
   );
+}
+
+function readLayoutFingerprints(files: unknown, destination: Map<string, string>): void {
+  if (!files || typeof files !== "object" || Array.isArray(files)) throw new Error("Invalid chunkLayouts file map");
+  for (const [file, proof] of Object.entries(files)) {
+    if (typeof proof !== "string" || !/^[a-f0-9]{16}:[a-f0-9]{64}$/.test(proof)) throw new Error("Invalid chunk layout fingerprint");
+    destination.set(file, proof);
+  }
 }
 
 /** Delete project metadata.

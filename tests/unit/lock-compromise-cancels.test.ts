@@ -37,7 +37,7 @@ let cancelDuringCompletedUpsert: (() => void) | null = null;
  * terminal write would never reach it.
  */
 let lastMetadata: Record<string, unknown> | null = null;
-let storedPoints = 0;
+const storedPoints = new Map<string, { id: string; payload?: Record<string, unknown> }>();
 /** Every indexingStatus value written to the metadata collection. */
 const savedStatuses: string[] = [];
 
@@ -67,21 +67,30 @@ vi.mock("@qdrant/js-client-rest", () => ({
     }
     async getCollection() {
       return {
-        points_count: storedPoints,
+        points_count: storedPoints.size,
         status: "green",
         config: { params: { vectors: { dense: { size: 3, distance: "Cosine" } } } },
       };
     }
     async createCollection() {}
     async createPayloadIndex() {}
-    async scroll() {
-      return { points: [], next_page_offset: null };
+    async scroll(_name: string, options?: { filter?: { must: { key?: string; match?: { value: string } }[] } }) {
+      const file = options?.filter?.must.find(condition => condition.key === "relativePath")?.match?.value;
+      const points = [...storedPoints.values()].filter(point => !file || point.payload?.relativePath === file);
+      return { points: points.sort((a, b) => a.id.localeCompare(b.id)), next_page_offset: null };
     }
-    async delete() {}
+    async delete(_name: string, options?: { filter?: { must: { key?: string; match?: { value: string }; has_id?: string[] }[] } }) {
+      const criteria = options?.filter?.must ?? [];
+      const file = criteria.find(condition => condition.key === "relativePath")?.match?.value;
+      const ids = criteria.find(condition => condition.has_id)?.has_id;
+      for (const [id, point] of storedPoints) {
+        if (file === point.payload?.relativePath && (!ids || ids.includes(id))) storedPoints.delete(id);
+      }
+    }
     async retrieve() {
       return lastMetadata === null ? [] : [{ payload: lastMetadata }];
     }
-    async upsert(_c: string, body: { points: Array<{ payload?: Record<string, unknown> }> }) {
+    async upsert(_c: string, body: { points: Array<{ id: string; payload?: Record<string, unknown> }> }) {
       if (fireOnNextUpsert) {
         fireOnNextUpsert = false;
         compromise?.(new Error("ENOENT: lock file no longer exists"));
@@ -104,7 +113,7 @@ vi.mock("@qdrant/js-client-rest", () => ({
           savedStatuses.push(status);
           lastMetadata = p.payload ?? null;
         } else {
-          storedPoints++;
+          storedPoints.set(String(p.id), p);
         }
       }
     }
@@ -139,6 +148,7 @@ let fireDuringGraphRebuild = false;
 vi.mock("../../src/services/code-graph.js", () => ({
   ensureDynamicLanguages: vi.fn(),
   getAstGrepLang: vi.fn(() => null),
+  shouldRebuildGraph: vi.fn(async () => ({ rebuild: true, graphExists: true, reason: "graph input changed" })),
   rebuildGraph: vi.fn(async () => {
     if (fireDuringGraphRebuild) {
       fireDuringGraphRebuild = false;
@@ -204,7 +214,7 @@ beforeEach(async () => {
   fireDuringArtifacts = false;
   cancelDuringCompletedUpsert = null;
   lastMetadata = null;
-  storedPoints = 0;
+  storedPoints.clear();
   savedStatuses.length = 0;
   process.env = {
     ...originalEnv,
@@ -266,6 +276,84 @@ describe("acquireProjectLock", () => {
 });
 
 describe("indexProject when the lock is lost mid-run", () => {
+  it.each(["indexProject", "updateProjectIndex"] as const)("%s starts no writes after losing the lock during chunk reconciliation", async (entry) => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { getClient } = await import("../../src/services/qdrant.js");
+    await fsp.writeFile(path.join(tmp, "a.ts"), "export const a = 1;\n");
+    await indexer.indexProject(tmp);
+    savedStatuses.length = 0;
+    vi.spyOn(getClient(), "scroll").mockImplementationOnce(async () => {
+      compromise?.(new Error("lock lost during the point scan"));
+      return { points: [], next_page_offset: null };
+    });
+
+    expect((await indexer[entry](tmp)).cancelled).toBe(true);
+    expect(savedStatuses).toEqual([]);
+  });
+
+  it.each([
+    ["indexProject", "replace"], ["indexProject", "remove"],
+    ["updateProjectIndex", "replace"], ["updateProjectIndex", "remove"],
+  ] as const)("%s starts no second %s deletion after the lock is lost", async (entry, action) => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { getClient } = await import("../../src/services/qdrant.js");
+    const files = ["a.ts", "b.ts"].map((name) => path.join(tmp, name));
+    for (const file of files) await fsp.writeFile(file, "export const value = 1;");
+    await indexer.indexProject(tmp);
+    for (const file of files) {
+      if (action === "remove") await fsp.unlink(file);
+      else await fsp.writeFile(file, "export const value = 2;");
+    }
+    savedStatuses.length = 0;
+    const first = vi.spyOn(getClient(), "delete").mockImplementationOnce(async () => {
+      compromise?.(new Error("lock lost during deletion"));
+      return { status: "completed", operation_id: 1 };
+    });
+    expect((await indexer[entry](tmp)).cancelled).toBe(true);
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(savedStatuses).toEqual(["in-progress"]);
+  });
+
+  it.each(["indexProject", "updateProjectIndex"] as const)("%s preserves the successor's checkpoint after an in-flight chunk upsert", async entry => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { acquireProjectLock, holdsProjectLock, releaseProjectLock } = await import("../../src/services/lock.js");
+    const { getClient } = await import("../../src/services/qdrant.js");
+    const file = path.join(tmp, "a.ts");
+    await fsp.writeFile(file, "export const a = 1;");
+    await indexer.indexProject(tmp);
+    await fsp.writeFile(file, "export const a = 2;");
+    const client = getClient();
+    const apply = client.upsert.bind(client);
+    savedStatuses.length = 0;
+    vi.spyOn(client, "upsert").mockImplementation(async (name, request) => {
+      const result = await apply(name, request);
+      if (request.points.some(point => point.payload?.relativePath === "a.ts")) {
+        compromise?.(new Error("lock lost during chunk upsert"));
+        expect(await acquireProjectLock(tmp, "index", undefined, { reentrant: false })).toBe(true);
+        lastMetadata = { ...lastMetadata, lastIndexedAt: "successor checkpoint" };
+      }
+      return result;
+    });
+    expect((await indexer[entry](tmp)).cancelled).toBe(true);
+    expect(lastMetadata?.lastIndexedAt).toBe("successor checkpoint");
+    expect(savedStatuses).toEqual(["in-progress"]);
+    try {
+      expect(holdsProjectLock(tmp, "index")).toBe(true);
+    } finally {
+      await releaseProjectLock(tmp, "index");
+    }
+  });
+
+  it("honours a user stop requested while the full-index tool was preparing infrastructure", async () => {
+    const indexer = await import("../../src/services/indexer.js");
+    indexer.setIndexingProgress(tmp, { type: "full-index", phase: "preparing infrastructure", startedAt: Date.now(), filesTotal: 0, filesProcessed: 0 });
+    expect(indexer.requestCancellation(tmp)).toBe(true);
+    indexer.setIndexingProgress(tmp, null);
+    expect((await indexer.indexProject(tmp)).cancelled).toBe(true);
+    expect(savedStatuses).toEqual([]);
+    expect((await indexer.indexProject(tmp)).cancelled).toBe(false);
+  });
+
   it("stops, and leaves the collection short of completed", async () => {
     const indexer = await import("../../src/services/indexer.js");
     const project = await fsp.mkdtemp(path.join(tmp, "project-"));
@@ -370,6 +458,31 @@ describe("indexProject when the lock is lost mid-run", () => {
 
     expect(result.cancelled).toBe(true);
     expect(savedStatuses.at(-1)).toBe("in-progress");
+  });
+
+  it.each(["graph decision", "symbol metadata"] as const)("starts no graph rebuild after losing ownership during the %s read", async phase => {
+    const indexer = await import("../../src/services/indexer.js");
+    const { projectIdFromPath } = await import("../../src/config.js");
+    const { rebuildGraph, shouldRebuildGraph } = await import("../../src/services/code-graph.js");
+    const { loadSymbolGraphMeta } = await import("../../src/services/symbol-graph-store.js");
+    await fsp.writeFile(path.join(tmp, "a.ts"), "export const a = 1;");
+    await indexer.indexProject(tmp);
+    vi.mocked(rebuildGraph).mockClear();
+    const decision = { rebuild: phase === "graph decision", graphExists: true, reason: "graph input" };
+    vi.mocked(shouldRebuildGraph).mockImplementationOnce(async () => {
+      if (phase === "graph decision") compromise?.(new Error("lost ownership during graph decision"));
+      return decision;
+    });
+    if (phase === "symbol metadata") {
+      vi.mocked(loadSymbolGraphMeta).mockImplementationOnce(async () => {
+        compromise?.(new Error("lost ownership during symbol metadata read"));
+        return null;
+      });
+    }
+    const target = { projectId: projectIdFromPath(tmp), allowCreate: false, assertCurrent: async () => {} };
+    const result = await indexer.updateProjectIndex(tmp, undefined, undefined, target);
+    expect(result.cancelled).toBe(true);
+    expect(rebuildGraph).not.toHaveBeenCalled();
   });
 
   it("stops at the phase boundary when the lock is lost during the graph rebuild", async () => {

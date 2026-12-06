@@ -10,7 +10,7 @@
  */
 
 import { constants as fsConstants } from "node:fs";
-import fsp from "node:fs/promises";
+import fsp, { type FileHandle } from "node:fs/promises";
 import path from "node:path";
 import {
   DETECT_HEAD_BYTES,
@@ -38,18 +38,23 @@ export async function readFileHead(absolutePath: string, maxBytes = DETECT_HEAD_
     if (!(await fh.stat()).isFile()) {
       throw Object.assign(new Error(`not a regular file: ${absolutePath}`), { code: "ENOTREG" });
     }
-    const buf = Buffer.alloc(maxBytes);
-    const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
-    // Normalised on the way out, so a head read from disk and the same window
-    // taken from content already in memory are one representation rather than
-    // two. They diverge otherwise: an invalid UTF-8 byte decodes to U+FFFD,
-    // which re-encodes to three bytes, so the window taken from decoded
-    // content ends earlier than the window taken from raw bytes. Comparing the
-    // two then reports an unchanged file as changed, every time it is asked.
-    return detectionHeadWindow(buf.subarray(0, bytesRead).toString("utf-8"), maxBytes);
+    return await readOpenFileHead(fh, maxBytes);
   } finally {
     await fh.close();
   }
+}
+
+/** Read the detection window from the regular file the caller already opened. */
+export async function readOpenFileHead(fh: FileHandle, maxBytes = DETECT_HEAD_BYTES): Promise<string> {
+  const buf = Buffer.alloc(maxBytes);
+  const { bytesRead } = await fh.read(buf, 0, maxBytes, 0);
+  // Normalised on the way out, so a head read from disk and the same window
+  // taken from content already in memory are one representation rather than
+  // two. They diverge otherwise: an invalid UTF-8 byte decodes to U+FFFD,
+  // which re-encodes to three bytes, so the window taken from decoded
+  // content ends earlier than the window taken from raw bytes. Comparing the
+  // two then reports an unchanged file as changed, every time it is asked.
+  return detectionHeadWindow(buf.subarray(0, bytesRead).toString("utf-8"), maxBytes);
 }
 
 /**

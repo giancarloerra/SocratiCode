@@ -2,24 +2,72 @@
 // Copyright (C) 2026 Giancarlo Erra - Altaire Limited
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { deletePoints, deleteCollection, getCollections } = vi.hoisted(() => ({ deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn() }));
+const { deletePoints, deleteCollection, getCollections, getCollection, scroll } = vi.hoisted(() => ({
+  scroll: vi.fn(), deletePoints: vi.fn(), deleteCollection: vi.fn(), getCollections: vi.fn(), getCollection: vi.fn(),
+}));
 
 vi.mock("@qdrant/js-client-rest", () => ({
-  QdrantClient: class { delete = deletePoints; deleteCollection = deleteCollection; getCollections = getCollections; },
+  QdrantClient: class {
+    scroll = scroll;
+    delete = deletePoints;
+    deleteCollection = deleteCollection;
+    getCollections = getCollections;
+    getCollection = getCollection;
+    async setPayload() { return { status: "completed" }; }
+  },
 }));
 vi.mock("../../src/services/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { deleteFileChunks, type ProjectReclamationEntry, removeProjectReclamationEntry } from "../../src/services/qdrant.js";
+import { deleteFileChunks, type ProjectReclamationEntry, pruneSupersededFileChunks, removeProjectReclamationEntry } from "../../src/services/qdrant.js";
 
 describe("file deletion completion", () => {
   beforeEach(() => {
     deletePoints.mockReset().mockResolvedValue({ status: "completed" });
+    getCollection.mockReset().mockResolvedValue({ config: {} });
+  });
+
+  it("reports cancellation when the pending repair configuration read fails after losing ownership", async () => {
+    let ownsLock = true;
+    scroll.mockReset().mockResolvedValue({ points: [{ id: "old" }], next_page_offset: null });
+    getCollection.mockImplementation(async () => {
+      ownsLock = false;
+      throw new Error("connection lost during configuration request");
+    });
+    await expect(pruneSupersededFileChunks("codebase_fixture", "file.ts", new Set(), () => ownsLock, async () => {})).resolves.toBe(false);
+    expect(getCollection).toHaveBeenCalledTimes(1);
+    expect(deletePoints).not.toHaveBeenCalled();
+  });
+
+  it("retries a transient repair configuration failure while ownership is retained", async () => {
+    scroll.mockReset().mockResolvedValue({ points: [], next_page_offset: null })
+      .mockResolvedValueOnce({ points: [{ id: "old" }], next_page_offset: null });
+    getCollection.mockRejectedValueOnce(new Error("temporary configuration read failure"));
+    await expect(pruneSupersededFileChunks("codebase_fixture", "file.ts", new Set(), () => true, async () => {})).resolves.toBe(true);
+    expect(getCollection).toHaveBeenCalledTimes(2);
+    expect(deletePoints).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["following page", "retry"] as const)("requests no prune %s after cancellation", async phase => {
+    let active = true;
+    scroll.mockReset().mockImplementation(async () => {
+      if (phase === "retry" || scroll.mock.calls.length > 1) {
+        active = false;
+        throw new Error("scroll unavailable");
+      }
+      return { points: [{ id: "old" }], next_page_offset: "next" };
+    });
+    deletePoints.mockImplementationOnce(async () => {
+      active = false;
+      return { status: "completed" };
+    });
+    await expect(pruneSupersededFileChunks("codebase_fixture", "file.ts", new Set(["current"]), () => active, async () => {})).resolves.toBe(false);
+    expect(scroll).toHaveBeenCalledTimes(1);
   });
 
   it("preserves the existing request when completion is not requested", async () => {
-    await deleteFileChunks("codebase_fixture", "removed.ts");
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts")).resolves.toBeUndefined();
     expect(deletePoints).toHaveBeenCalledWith("codebase_fixture", {
       filter: { must: [{ key: "relativePath", match: { value: "removed.ts" } }] },
     });
@@ -31,6 +79,35 @@ describe("file deletion completion", () => {
       filter: { must: [{ key: "relativePath", match: { value: "removed.ts" } }] },
       wait: true,
     });
+  });
+
+  it("checks ownership again before retrying a failed deletion", async () => {
+    let ownsLock = true;
+    deletePoints.mockImplementationOnce(async () => {
+      ownsLock = false;
+      throw new Error("connection closed");
+    });
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts", true, () => ownsLock)).resolves.toBe(false);
+    expect(deletePoints).toHaveBeenCalledTimes(1);
+  });
+
+  it("verifies the checkout again before a network retry and propagates a changed root immediately", async () => {
+    const verifyRoot = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("checkout changed"));
+    deletePoints.mockRejectedValueOnce(new Error("connection closed"));
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts", true, () => true, verifyRoot)).rejects.toThrow("checkout changed");
+    expect(verifyRoot).toHaveBeenCalledTimes(2);
+    expect(deletePoints).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops a guarded deletion if ownership is lost on the last transport attempt", async () => {
+    let ownsLock = true;
+    let attempts = 0;
+    deletePoints.mockImplementation(async () => {
+      if (++attempts === 3) ownsLock = false;
+      throw new Error("connection closed");
+    });
+    await expect(deleteFileChunks("codebase_fixture", "removed.ts", true, () => ownsLock)).resolves.toBe(false);
+    expect(attempts).toBe(3);
   });
 
   it("propagates a failed completion request instead of reporting deletion success", async () => {

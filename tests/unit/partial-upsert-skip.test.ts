@@ -60,6 +60,36 @@ afterEach(() => {
 });
 
 describe("upsertPreEmbeddedChunks partial failure handling", () => {
+  it.each(["next batch", "retry", "per-point retry"] as const)("starts no %s upsert once the indexing lock is lost", async phase => {
+    const { getClient, upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
+    let owned = true;
+    const upsert = vi.spyOn(getClient(), "upsert").mockImplementation(async () => {
+      if (phase === "per-point retry" && upsert.mock.calls.length <= 3) throw new Error("batch rejected");
+      owned = false;
+      if (phase === "retry") throw new Error("connection closed");
+      return { status: "completed", operation_id: 1 };
+    });
+    const count = phase === "next batch" ? 101 : 2;
+    const points = Array.from({ length: count }, (_, n) => point(String(n), "file.ts"));
+    await upsertPreEmbeddedChunks("codebase_test", points, () => owned);
+    expect(upsert).toHaveBeenCalledTimes(phase === "per-point retry" ? 4 : 1);
+  });
+
+  it.each([2, 4])("preserves the checkout error before repair write attempt %i", async changedAt => {
+    const { getClient, upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
+    const write = vi.spyOn(getClient(), "upsert").mockRejectedValue(new Error("transport failed"));
+    const changed = new Error("checkout changed");
+    let checks = 0;
+    const verify = async () => { if (++checks === changedAt) throw changed; };
+    try {
+      await expect(upsertPreEmbeddedChunks("codebase_test", [point("one", "src/kept.ts")], () => true, verify))
+        .rejects.toBe(changed);
+      expect(write).toHaveBeenCalledTimes(changedAt - 1);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
   it("throws when a point still fails after the per-point fallback", async () => {
     const { upsertPreEmbeddedChunks } = await import("../../src/services/qdrant.js");
 
