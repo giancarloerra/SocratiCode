@@ -1060,6 +1060,12 @@ function chunkByLines(
 
 class DeferredFileRemoval extends Error {}
 
+function markPendingRemovals(hashes: Map<string, string>, current: ReadonlySet<string>): void {
+  for (const [file, hash] of hashes) {
+    if (!current.has(file) && hash !== STORED_ONLY_CHUNK_REPAIR) hashes.set(file, PENDING_CHUNK_REPAIR);
+  }
+}
+
 async function removeAbsentFiles(
   collection: string, hashes: Map<string, string>, pending: Set<string>, current: ReadonlySet<string>,
   waitForCompletion: boolean, canDelete: () => boolean, verifyRemoval: (file: string) => Promise<void>,
@@ -1588,12 +1594,15 @@ async function indexProjectLocked(
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
+  const currentFileSet = new Set(files.filter(relativePath => !oversizedFiles.has(relativePath)));
+  const checkRemovals = hasExistingData || pathsToRepair.size > 0;
+  if (checkRemovals) markPendingRemovals(hashes, currentFileSet);
   // Persist the profile before the first vector write.
   await verifyRoot();
   await saveProjectMetadata(collection, resolvedPath, 0, hashes.size - pathsToRepair.size,
     hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts, audit.previousLayouts);
   await target?.assertCurrent();
-  if (hasExistingData || pathsToRepair.size > 0) {
+  if (checkRemovals) {
     onProgress?.(`${chunkedFiles.length} files changed, ${skippedCount} unchanged/skipped`);
 
     // Delete old chunks for changed files
@@ -1606,9 +1615,6 @@ async function indexProjectLocked(
     }
 
     // Handle deleted files
-    const currentFileSet = new Set(
-      files.filter((relativePath) => !oversizedFiles.has(relativePath)),
-    );
     await removeAbsentFiles(collection, hashes, pathsToRepair, currentFileSet, Boolean(target), canDelete,
       file => verifyRemoval(file, effectiveMaxFileBytes), repairErrors, unavailable);
   }
@@ -2104,14 +2110,13 @@ export async function updateProjectIndex(
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
   }
+  const currentFileSet = new Set(currentFiles.filter(relativePath => !oversizedFiles.has(relativePath)));
+  markPendingRemovals(hashes, currentFileSet);
   await verifyRoot();
   await saveProjectMetadata(collection, resolvedPath, 0, hashes.size - pathsToRepair.size,
     hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts, audit.previousLayouts);
   const unchangedCount = currentFiles.length - changedFiles.length;
   onProgress?.(`${changedFiles.length} files changed, ${unchangedCount} unchanged/skipped`);
-  const currentFileSet = new Set(
-    currentFiles.filter((relativePath) => !oversizedFiles.has(relativePath)),
-  );
 
   let added = 0;
   let updated = 0;

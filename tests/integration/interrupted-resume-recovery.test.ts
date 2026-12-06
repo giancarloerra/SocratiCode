@@ -407,6 +407,41 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
+  it.each([indexProject, updateProjectIndex])("recovers a tracked file restored after its deletion was interrupted through %p", async run => {
+    const project = path.join(root, "interrupted-tracked-deletion");
+    const file = "returning.txt";
+    const content = "same source restored";
+    const collection = collectionName(projectIdFromPath(project));
+    try {
+      await writeFiles(project, { [file]: content, "control.txt": "stay indexed" });
+      await indexProject(project);
+      await fsp.unlink(path.join(project, file));
+      const qdrant = await import("../../src/services/qdrant.js");
+      const deleteChunks = qdrant.deleteFileChunks;
+      const interrupted = vi.spyOn(qdrant, "deleteFileChunks").mockImplementationOnce(async (name, relative, _wait, canDelete, verify) => {
+        expect(name).toBe(collection);
+        expect(relative).toBe(file);
+        expect(await deleteChunks(name, relative, true, canDelete, verify)).toBe(true);
+        throw new Error("stopped after deleting the file's points");
+      });
+      try {
+        await expect(run(project)).rejects.toThrow(/stopped after deleting the file/);
+        expect(interrupted).toHaveBeenCalledTimes(1);
+      } finally {
+        interrupted.mockRestore();
+      }
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set(["control.txt"]));
+      expect(await loadIndexingStatus(collection)).toBe("in-progress");
+      await writeFiles(project, { [file]: content });
+      await run(project);
+      expect(await listIndexedFilePaths(collection)).toEqual(new Set(["control.txt", file]));
+      expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent(content));
+      expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
   it.each(["all missing", "partly missing", "legacy without a layout"] as const)("reports an incomplete saved file with %s after reopening metadata", async state => {
     const project = path.join(root, "old-layout-record");
     const file = "tracked.txt";
