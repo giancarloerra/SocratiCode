@@ -1000,20 +1000,26 @@ export async function hasFileChunks(collection: string, relativePath: string, ca
   return false;
 }
 
+interface RetainedChunks {
+  contentHash: string;
+  textById: ReadonlyMap<string, string>;
+}
+
 async function verifyRetainedChunks(
   collection: string, relativePath: string, currentIds: ReadonlySet<string>, canDelete: () => boolean,
-  afterPrune: boolean, currentHash?: string,
+  afterPrune: boolean, retained?: RetainedChunks,
 ): Promise<boolean> {
-  const missing = currentHash === undefined ? undefined : new Set(currentIds);
-  for await (const points of scrollPointPages(collection, missing ? ["contentHash"] : false,
+  const missing = retained && new Set(currentIds);
+  for await (const points of scrollPointPages(collection, retained ? ["contentHash", "content"] : false,
     "Verify remaining file chunks", 1000, "repair", relativePath, canDelete)) {
     if (!canDelete()) return false;
     for (const point of points) {
       const id = String(point.id);
       if (!currentIds.has(id)) {
         if (afterPrune) throw new Error(`Cannot complete repair for ${relativePath}: obsolete chunks remain. Run an update to retry.`);
-      } else if (missing && point.payload?.contentHash === currentHash) {
-        missing.delete(id);
+      } else if (retained && point.payload?.contentHash === retained.contentHash &&
+        point.payload?.content === retained.textById.get(id)) {
+        missing?.delete(id);
       }
     }
   }
@@ -1025,11 +1031,11 @@ async function verifyRetainedChunks(
 /** Retire old IDs after replacements were stored or while the full current set is already present. */
 export async function pruneSupersededFileChunks(
   collection: string, relativePath: string, currentIds: ReadonlySet<string>,
-  canDelete: () => boolean, verifySource: () => Promise<void>, currentHash?: string,
+  canDelete: () => boolean, verifySource: () => Promise<void>, retained?: RetainedChunks,
 ): Promise<boolean> {
   if (!canDelete()) return false;
   await verifySource();
-  if (currentHash !== undefined && !await verifyRetainedChunks(collection, relativePath, currentIds, canDelete, false, currentHash)) {
+  if (retained && !await verifyRetainedChunks(collection, relativePath, currentIds, canDelete, false, retained)) {
     return false;
   }
   let pruned = false;
@@ -1059,7 +1065,7 @@ export async function pruneSupersededFileChunks(
     pruned = true;
   }
   // A delayed mark can invalidate a delete filter. Qdrant acknowledges a delete that matches zero points.
-  if ((pruned || currentHash !== undefined) && !await verifyRetainedChunks(collection, relativePath, currentIds, canDelete, true, currentHash)) {
+  if ((pruned || retained) && !await verifyRetainedChunks(collection, relativePath, currentIds, canDelete, true, retained)) {
     return false;
   }
   if (!canDelete()) return false;

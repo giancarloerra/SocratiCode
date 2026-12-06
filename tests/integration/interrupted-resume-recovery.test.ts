@@ -992,7 +992,52 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
     }
   });
 
-  it.each([indexProject, updateProjectIndex])("verifies current point IDs before pruning same-hash surplus through %p", async run => {
+  it("preserves a legacy layout and reports a mismatch if it also contains an obsolete revision", async () => {
+    const project = path.join(root, "partial-current-excerpt");
+    const relativePath = "tracked.ts";
+    const source = ["function probe() {", ...Array.from({ length: 100 }, (_, i) => `  const a${i} = ${i};`), "}"].join("\n");
+    const collection = collectionName(projectIdFromPath(project));
+    const client = getClient();
+    const points = async () => (await client.scroll(collection, { with_payload: true, with_vector: true, limit: 10 })).points;
+    try {
+      await writeFiles(project, { [relativePath]: source });
+      await indexProject(project);
+      const current = await points();
+      const point = current[0];
+      if (current.length !== 1 || !point?.vector || !point.payload) throw new Error("Expected one AST chunk");
+      const vector = point.vector;
+      const profile = await loadProjectEffectiveProfile(collection);
+      const hashes = await loadProjectHashes(collection);
+      if (!profile || !hashes) throw new Error("Expected the saved profile and file hash");
+      // The line-based fallback can share the AST chunk's ID but cover fewer lines.
+      const previousLayout = chunkFileContent("fallback.txt", relativePath, source);
+      expect(previousLayout).toHaveLength(2);
+      expect(previousLayout[0].id).toBe(point.id);
+      expect(previousLayout[0].content).not.toBe(point.payload.content);
+      await client.upsert(collection, { wait: true, points: previousLayout.map(chunk => ({
+        id: chunk.id, vector, payload: { ...point.payload, content: chunk.content, startLine: chunk.startLine, endLine: chunk.endLine },
+      })) });
+      await saveProjectMetadata(collection, project, 1, 1, hashes, "completed", profile);
+      const compatible = await points();
+      expect(await updateProjectIndex(project)).toMatchObject({ updated: 0, chunksCreated: 0 });
+      expect(await points()).toEqual(compatible);
+
+      const olderSource = Array.from({ length: 210 }, (_, i) => `Older line ${i}.`).join("\n");
+      const obsolete = chunkFileContent("fallback.txt", relativePath, olderSource).at(-1);
+      if (!obsolete || compatible.some(p => p.id === obsolete.id)) throw new Error("Expected an obsolete tail chunk");
+      await client.upsert(collection, { wait: true, points: [{
+        id: obsolete.id, vector, payload: { ...point.payload, content: obsolete.content, startLine: obsolete.startLine,
+          endLine: obsolete.endLine, contentHash: hashContent(olderSource) },
+      }] });
+      const before = await points();
+      await expect(updateProjectIndex(project)).rejects.toThrow(/tracked\.ts.+missing current chunks/);
+      expect(await points()).toEqual(before);
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each([indexProject, updateProjectIndex])("verifies current point IDs before pruning surplus through %p", async run => {
     const project = path.join(root, "wrong-layout");
     const collection = collectionName(projectIdFromPath(project));
     try {
@@ -1018,7 +1063,8 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         await client.delete(collection, { wait: true, points: [correct.id] });
         await client.upsert(collection, { wait: true, points: [{
           id: "00000000-0000-4000-8000-000000000099", vector: correct.vector,
-          payload: { ...correct.payload, startLine: 99, content: "superseded excerpt" },
+          payload: { ...correct.payload, startLine: 99, content: "superseded excerpt",
+            ...(legacy ? { contentHash: hashContent("superseded excerpt") } : {}) },
         }] });
         const inconsistent = await points();
         expect(inconsistent).toHaveLength(original.length);

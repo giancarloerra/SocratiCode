@@ -370,6 +370,11 @@ function chunksNeedingIndex(
   const expectedIds = new Set(chunks.map(chunk => chunk.id));
   for (const id of [...expectedIds].sort()) expected.update(id).update("\n");
   const signature = expected.digest("hex");
+  if (sameContent && !pending && audit.observed.has(relativePath) && signature !== observed) {
+    // A released index can use a different parser layout for the same source.
+    // With no stale hashes or contradictory layout record, preserve those points.
+    return null;
+  }
   audit.layouts.set(relativePath, `${contentHash}:${signature}`);
   if (sameContent) {
     if (!pending && signature === observed) return null;
@@ -1107,8 +1112,11 @@ async function finishRepairs(
       await verifyRoot();
       if (!sameFileStat(checked, statSync(file.absolutePath, { bigint: true }))) throw changed();
     };
-    if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifySource,
-      file.pruneOnly ? file.contentHash : undefined)) return false;
+    const retained = file.pruneOnly ? {
+      contentHash: file.contentHash,
+      textById: new Map(file.chunks.map(chunk => [chunk.id, chunk.content])),
+    } : undefined;
+    if (!await pruneSupersededFileChunks(collection, file.relativePath, currentIds, canDelete, verifySource, retained)) return false;
   }
   return true;
 }
