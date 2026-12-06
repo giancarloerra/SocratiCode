@@ -25,6 +25,50 @@ import { createHash } from "node:crypto";
  */
 export const SPLITTING_INDEX_FORMAT_VERSION = 2;
 
+/**
+ * Cut `text` to at most `maxChars` UTF-16 units without keeping half of a
+ * surrogate pair.
+ *
+ * A plain `substring` at a UTF-16 index can end on the high half of an astral
+ * character (most emoji). That half is a lone surrogate: JSON.stringify escapes
+ * it, and Qdrant's strict JSON parser rejects the whole request body, so the
+ * chunk can never be stored. Dropping the dangling half keeps the cut inside the
+ * cap and moves no other boundary, so ids and offsets stay as they were.
+ */
+export function truncateToCharCap(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const last = text.charCodeAt(maxChars - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? maxChars - 1 : maxChars;
+  return text.substring(0, end);
+}
+
+/**
+ * Replace every lone UTF-16 surrogate in `text` with U+FFFD.
+ *
+ * Same result as `String.prototype.toWellFormed`, which the ES2022 lib this
+ * project compiles against does not declare. Applied at the Qdrant write
+ * boundary, it only changes strings Qdrant would reject anyway.
+ */
+export function toWellFormedText(text: string): string {
+  let out: string | null = null;
+  let from = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        i++;
+        continue;
+      }
+    } else if (code < 0xdc00 || code > 0xdfff) {
+      continue;
+    }
+    out = `${out ?? ""}${text.slice(from, i)}\uFFFD`;
+    from = i + 1;
+  }
+  return out === null ? text : out + text.slice(from);
+}
+
 /** Format a sha256 digest as a valid UUID (required by Qdrant): 8-4-4-4-12 */
 export function uuidFromSeed(seed: string): string {
   const hash = createHash("sha256").update(seed).digest("hex").slice(0, 32);

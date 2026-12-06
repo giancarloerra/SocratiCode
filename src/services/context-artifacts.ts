@@ -27,6 +27,7 @@ import {
   continuationId,
   SPLITTING_INDEX_FORMAT_VERSION,
   splitTextToCharCap,
+  truncateToCharCap,
 } from "./chunk-split.js";
 import { generateEmbeddings, prepareDocumentText } from "./embeddings.js";
 import { createIgnoreFilter, shouldIgnore } from "./ignore.js";
@@ -414,7 +415,7 @@ export function chunkArtifactContent(
         id,
         content:
           chunkContent.length > maxChunkChars
-            ? chunkContent.substring(0, maxChunkChars)
+            ? truncateToCharCap(chunkContent, maxChunkChars)
             : chunkContent,
         startLine: start + 1, // 1-based
         endLine: end,

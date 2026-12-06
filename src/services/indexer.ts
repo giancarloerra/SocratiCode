@@ -30,6 +30,8 @@ import {
   continuationId,
   SPLITTING_INDEX_FORMAT_VERSION,
   splitTextToCharCap,
+  toWellFormedText,
+  truncateToCharCap,
   uuidFromSeed,
 } from "./chunk-split.js";
 import { ensureDynamicLanguages, gdscriptParserAvailable, getAstGrepLang, rebuildGraph, removeGraph, shouldRebuildGraph } from "./code-graph.js";
@@ -640,7 +642,7 @@ function splitToCharCap(
     return chunks
       .map((c) =>
         c.content.length > maxChunkChars
-          ? { ...c, content: c.content.substring(0, maxChunkChars) }
+          ? { ...c, content: truncateToCharCap(c.content, maxChunkChars) }
           : c,
       )
       .filter((c) => c.content.trim().length > 0);
@@ -763,6 +765,12 @@ function chunkByCharacters(
  * is seeded from that byte offset. Reproducing the bytes is therefore not
  * enough: anything but this exact loop gives such a collection different ids
  * and different line ranges on the next incremental update.
+ *
+ * One output differs from the released loop: a boundary chosen by offset can
+ * split a surrogate pair, and the emitted content replaces each lone half with
+ * U+FFFD, as the Qdrant write does. Repair compares stored text with this
+ * content, so both must agree. Offsets, ids and line ranges still come from the
+ * raw slice; the replacement is one UTF-16 unit for one, so no length moves.
  */
 function chunkByCharactersLegacy(
   filePath: string,
@@ -799,7 +807,7 @@ function chunkByCharactersLegacy(
       id: chunkId(relativePath, offset), // byte offset → unique ID even for 1-line files
       filePath,
       relativePath,
-      content: chunkContent,
+      content: toWellFormedText(chunkContent),
       startLine,
       endLine,
       language,
