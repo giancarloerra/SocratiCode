@@ -1005,6 +1005,12 @@ interface RetainedChunks {
   textById: ReadonlyMap<string, string>;
 }
 
+export class MissingRetainedChunks extends Error {
+  constructor(relativePath: string, missing: number, total: number, readonly afterPrune: boolean) {
+    super(`Cannot repair ${relativePath}: missing current chunks (${missing} of ${total}).`);
+  }
+}
+
 async function verifyRetainedChunks(
   collection: string, relativePath: string, currentIds: ReadonlySet<string>, canDelete: () => boolean,
   afterPrune: boolean, retained?: RetainedChunks,
@@ -1024,7 +1030,7 @@ async function verifyRetainedChunks(
     }
   }
   if (!canDelete()) return false;
-  if (missing?.size) throw new Error(`Cannot repair ${relativePath}: missing current chunks (${missing.size} of ${currentIds.size}).`);
+  if (missing?.size) throw new MissingRetainedChunks(relativePath, missing.size, currentIds.size, afterPrune);
   return true;
 }
 

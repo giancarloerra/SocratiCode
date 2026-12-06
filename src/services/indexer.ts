@@ -63,6 +63,7 @@ import {
   loadIndexingStatus,
   loadProjectEffectiveProfile,
   loadProjectHashes,
+  MissingRetainedChunks,
   pruneSupersededFileChunks,
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
@@ -299,6 +300,7 @@ interface PreparedFile {
   contentHash: string;
   chunks: FileChunk[];
   pruneOnly: boolean;
+  legacyLayout: boolean;
 }
 
 const EMPTY_CHUNK_LAYOUT = createHash("sha256").digest("hex");
@@ -333,17 +335,20 @@ async function reconcileHashesWithStoredPoints(
   for (const [file, hash] of hashes) {
     const proof = layouts.get(file);
     const actual = observed.get(file) ?? EMPTY_CHUNK_LAYOUT;
-    if (proof?.startsWith(`${hash}:`) && proof !== `${hash}:${actual}`) pending.add(file);
-    if (!observed.has(file) && (interrupted || !hasExistingData) && proof !== `${hash}:${EMPTY_CHUNK_LAYOUT}`) {
+    const hasCurrentLayout = proof?.startsWith(`${hash}:`);
+    if (hasCurrentLayout && proof !== `${hash}:${actual}`) pending.add(file);
+    if (!hasCurrentLayout && !observed.has(file) && (interrupted || !hasExistingData)) {
+      // Recover old checkpoints that predate layout records. A recorded layout
+      // with missing points stays report-only unless a replacement was pending.
       pending.add(file);
+      hashes.set(file, PENDING_CHUNK_REPAIR);
     }
   }
   for (const file of pending) {
     const previous = hashes.get(file);
     if (previous === undefined) {
       hashes.set(file, STORED_ONLY_CHUNK_REPAIR);
-    } else if (!observed.has(file) && (previous === STORED_ONLY_CHUNK_REPAIR || interrupted || !hasExistingData)) {
-      // Preserve recovery after an interrupted write that removed every chunk.
+    } else if (previous === STORED_ONLY_CHUNK_REPAIR && !observed.has(file)) {
       hashes.set(file, PENDING_CHUNK_REPAIR);
     }
   }
@@ -358,7 +363,8 @@ function chunksNeedingIndex(
   absolutePath: string, relativePath: string, content: string, contentHash: string,
   hashes: Map<string, string>, audit: ChunkAudit, profile: EffectiveIndexProfile, extensionLanguageMap: Map<string, string>,
 ): PreparedFile | null {
-  const sameContent = hashes.get(relativePath) === contentHash;
+  const previousHash = hashes.get(relativePath);
+  const sameContent = previousHash === contentHash;
   const observed = audit.observed.get(relativePath) ?? EMPTY_CHUNK_LAYOUT;
   const pending = audit.pending.has(relativePath);
   if (sameContent && !pending && verifiedChunkLayout(audit, relativePath, contentHash)) return null;
@@ -370,20 +376,18 @@ function chunksNeedingIndex(
   const expectedIds = new Set(chunks.map(chunk => chunk.id));
   for (const id of [...expectedIds].sort()) expected.update(id).update("\n");
   const signature = expected.digest("hex");
-  if (sameContent && !pending && audit.observed.has(relativePath) && signature !== observed) {
-    // A released index can use a different parser layout for the same source.
-    // With no stale hashes or contradictory layout record, preserve those points.
-    return null;
-  }
+  const legacyLayout = sameContent && !pending && audit.observed.has(relativePath) && signature !== observed;
   audit.layouts.set(relativePath, `${contentHash}:${signature}`);
   if (sameContent) {
     if (!pending && signature === observed) return null;
     // Keep the saved hash so a later attempt still verifies the same file.
     audit.pending.add(relativePath);
-  } else if (pending && hashes.get(relativePath) !== STORED_ONLY_CHUNK_REPAIR) {
+  } else if (previousHash !== undefined && previousHash !== STORED_ONLY_CHUNK_REPAIR) {
+    // Persist the intent before changing points, even for a normal edit. If the
+    // source is restored after an interrupted replacement it still needs repair.
     hashes.set(relativePath, PENDING_CHUNK_REPAIR);
   }
-  return { absolutePath, relativePath, contentHash, chunks, pruneOnly: sameContent };
+  return { absolutePath, relativePath, contentHash, chunks, pruneOnly: sameContent, legacyLayout };
 }
 
 function cancelledBeforeIndexWrites(
@@ -1121,13 +1125,32 @@ async function finishRepairs(
   return true;
 }
 
-async function pruneAlreadyIndexedFiles(
-  collection: string, files: PreparedFile[], repairs: Set<string>,
-  canDelete: () => boolean, verifyRoot: () => Promise<void>, maxBytes: number,
-): Promise<void> {
-  const storedRepairs = files.filter(file => file.pruneOnly);
-  if (!await finishRepairs(collection, storedRepairs, repairs, canDelete, verifyRoot, maxBytes)) return;
-  for (const file of storedRepairs) repairs.delete(file.relativePath);
+async function pruneAlreadyIndexedFiles<T extends PreparedFile>(
+  collection: string, files: T[], audit: ChunkAudit,
+  canDelete: () => boolean, verifyRoot: () => Promise<void>, maxBytes: number, repairErrors: string[],
+): Promise<T[]> {
+  const ready: T[] = [];
+  for (const file of files) {
+    if (file.pruneOnly) {
+      try {
+        if (!await finishRepairs(collection, [file], audit.pending, canDelete, verifyRoot, maxBytes)) break;
+        audit.pending.delete(file.relativePath);
+      } catch (error) {
+        if (!(error instanceof MissingRetainedChunks)) throw error;
+        if (file.legacyLayout && !error.afterPrune) {
+          // An older parser can produce a different valid layout for the same
+          // revision. There was neither a stale hash nor a contrary layout record.
+          audit.pending.delete(file.relativePath);
+          audit.layouts.delete(file.relativePath);
+        } else {
+          repairErrors.push(error.message);
+        }
+        continue;
+      }
+    }
+    ready.push(file);
+  }
+  return ready;
 }
 
 /** Get all indexable files in a project directory */
@@ -1503,7 +1526,7 @@ async function indexProjectLocked(
   progress.filesTotal = files.length;
   onProgress?.(`Found ${files.length} indexable files`);
 
-  const chunkedFiles: PreparedFile[] = [];
+  const scannedFiles: PreparedFile[] = [];
   const oversizedFiles = new Set<string>();
   const repairErrors = [...discoveryErrors];
   let skippedCount = 0;
@@ -1535,16 +1558,15 @@ async function indexProjectLocked(
     );
 
     for (const r of results) {
-      if (r) chunkedFiles.push(r);
+      if (r) scannedFiles.push(r);
       else skippedCount++;
     }
     progress.filesProcessed = Math.min(i + batch.length, files.length);
   }
 
   const canDelete = () => ownsLock() && !signal.aborted;
-  // A missing current chunk must leave the previous checkpoint intact. Otherwise
-  // its next check could be mistaken for recovery after an interrupted write.
-  await pruneAlreadyIndexedFiles(collection, chunkedFiles, pathsToRepair, canDelete, verifyRoot, effectiveMaxFileBytes);
+  const chunkedFiles = await pruneAlreadyIndexedFiles(collection, scannedFiles, audit, canDelete, verifyRoot, effectiveMaxFileBytes, repairErrors);
+  skippedCount += scannedFiles.length - chunkedFiles.length;
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
     return { filesIndexed: 0, chunksCreated: 0, cancelled: true };
   }
@@ -2009,7 +2031,7 @@ export async function updateProjectIndex(
     isNew: boolean;
   }
 
-  const changedFiles: ChangedFile[] = [];
+  const scannedFiles: ChangedFile[] = [];
   const oversizedFiles = new Set<string>();
   const repairErrors = [...discoveryErrors];
   // Files this run tried to read and could not. The index keeps whatever hash
@@ -2052,12 +2074,12 @@ export async function updateProjectIndex(
       }),
     );
 
-    changedFiles.push(...results.filter((r): r is ChangedFile => r !== null));
+    scannedFiles.push(...results.filter((r): r is ChangedFile => r !== null));
     progress.filesProcessed = Math.min(i + batch.length, currentFiles.length);
   }
 
   const canDelete = () => ownsLock() && !signal.aborted;
-  await pruneAlreadyIndexedFiles(collection, changedFiles, pathsToRepair, canDelete, verifyRoot, effectiveMaxFileBytes);
+  const changedFiles = await pruneAlreadyIndexedFiles(collection, scannedFiles, audit, canDelete, verifyRoot, effectiveMaxFileBytes, repairErrors);
   if (cancelledBeforeIndexWrites(resolvedPath, progress, ownsLock, signal, onProgress)) {
     return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: true };
   }
