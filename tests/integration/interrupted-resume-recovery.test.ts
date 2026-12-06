@@ -452,6 +452,11 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
           } finally {
             unavailable.mockRestore();
           }
+          const verifiedLayouts = new Map<string, string>();
+          const priorLayouts = new Map<string, string>();
+          await loadIndexingStatus(collection, verifiedLayouts, priorLayouts);
+          expect(verifiedLayouts.has(file)).toBe(false);
+          expect(priorLayouts.get(file)).toBe(old.files[file]);
         }
       }
       await expect(updateProjectIndex(project)).rejects.toThrow(/tracked\.txt.+missing current chunks/);
@@ -1145,6 +1150,15 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       const olderSource = Array.from({ length: 210 }, (_, i) => `Older line ${i}.`).join("\n");
       const obsolete = chunkFileContent("fallback.txt", relativePath, olderSource).at(-1);
       if (!obsolete || compatible.some(p => p.id === obsolete.id)) throw new Error("Expected an obsolete tail chunk");
+      await client.upsert(collection, { wait: true, points: [{
+        id: obsolete.id, vector, payload: { ...point.payload, content: obsolete.content, startLine: obsolete.startLine,
+          endLine: obsolete.endLine },
+      }] });
+      await expect(updateProjectIndex(project)).rejects.toThrow(/tracked\.ts.+missing current chunks/);
+      await client.delete(collection, { points: [obsolete.id], wait: true });
+      expect(await updateProjectIndex(project)).toMatchObject({ updated: 0, chunksCreated: 0 });
+      expect(await points()).toEqual(compatible);
+
       await client.upsert(collection, { wait: true, points: [{
         id: obsolete.id, vector, payload: { ...point.payload, content: obsolete.content, startLine: obsolete.startLine,
           endLine: obsolete.endLine, contentHash: hashContent(olderSource) },

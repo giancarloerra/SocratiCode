@@ -1738,6 +1738,7 @@ export async function saveProjectMetadata(
   effectiveProfile: EffectiveIndexProfile,
   ownsLock?: () => boolean,
   expectedLayouts?: ReadonlyMap<string, string>,
+  previousLayouts?: ReadonlyMap<string, string>,
 ): Promise<void> {
   if (ownsLock && !ownsLock()) return;
   await ensureMetadataCollection();
@@ -1747,6 +1748,7 @@ export async function saveProjectMetadata(
 
   const hashObj: Record<string, string> = Object.create(null);
   const layouts: Record<string, string> = Object.create(null);
+  const olderLayouts: Record<string, string> = Object.create(null);
   const unclaimed: string[] = [];
   for (const [file, hash] of fileHashes) {
     if (hash === STORED_ONLY_CHUNK_REPAIR) {
@@ -1755,7 +1757,9 @@ export async function saveProjectMetadata(
     } else {
       hashObj[file] = hash;
       const proof = expectedLayouts?.get(file);
+      const older = previousLayouts?.get(file);
       if (proof?.startsWith(`${hash}:`)) layouts[file] = proof;
+      else if (older?.startsWith(`${hash}:`)) olderLayouts[file] = older;
     }
   }
 
@@ -1775,7 +1779,9 @@ export async function saveProjectMetadata(
           filesIndexed,
           fileHashes: JSON.stringify(hashObj),
           ...(unclaimed.length ? { pendingStoredOnly: unclaimed } : {}),
-          ...(expectedLayouts ? { chunkLayouts: JSON.stringify({ version: SOCRATICODE_VERSION, files: layouts }) } : {}),
+          ...(expectedLayouts ? { chunkLayouts: JSON.stringify({ version: SOCRATICODE_VERSION, files: layouts,
+            ...(Object.keys(olderLayouts).length ? { previousFiles: olderLayouts } : {}),
+          }) } : {}),
           indexingStatus,
           effectiveIndexProfile: JSON.stringify(effectiveProfile),
           ...ownership,
@@ -1897,13 +1903,8 @@ export async function loadIndexingStatus(
     const stored = JSON.parse(payload.chunkLayouts as string);
     if (!stored || typeof stored.version !== "string") throw new Error("Invalid chunkLayouts metadata");
     const destination = stored.version === SOCRATICODE_VERSION ? layouts : previousLayouts;
-    if (destination) {
-      if (!stored.files || typeof stored.files !== "object" || Array.isArray(stored.files)) throw new Error("Invalid chunkLayouts file map");
-      for (const [file, proof] of Object.entries(stored.files)) {
-        if (typeof proof !== "string" || !/^[a-f0-9]{16}:[a-f0-9]{64}$/.test(proof)) throw new Error("Invalid chunk layout fingerprint");
-        destination.set(file, proof);
-      }
-    }
+    if (destination) readLayoutFingerprints(stored.files, destination);
+    if (previousLayouts && stored.previousFiles !== undefined) readLayoutFingerprints(stored.previousFiles, previousLayouts);
   }
   // Records written before the status field existed were complete.
   const status = payload.indexingStatus ?? "completed";
@@ -1913,6 +1914,14 @@ export async function loadIndexingStatus(
     `Unrecognised indexingStatus ${JSON.stringify(status)} in metadata for ${collName}. ` +
       "Refusing to guess whether the last run completed.",
   );
+}
+
+function readLayoutFingerprints(files: unknown, destination: Map<string, string>): void {
+  if (!files || typeof files !== "object" || Array.isArray(files)) throw new Error("Invalid chunkLayouts file map");
+  for (const [file, proof] of Object.entries(files)) {
+    if (typeof proof !== "string" || !/^[a-f0-9]{16}:[a-f0-9]{64}$/.test(proof)) throw new Error("Invalid chunk layout fingerprint");
+    destination.set(file, proof);
+  }
 }
 
 /** Delete project metadata.

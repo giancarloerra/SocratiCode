@@ -223,6 +223,7 @@ async function persistIndexResult(
   signal: AbortSignal,
   pendingRepairs: boolean,
   layouts: ReadonlyMap<string, string>,
+  previousLayouts: ReadonlyMap<string, string>,
 ): Promise<boolean> {
   if (!ownsLock() || signal.aborted) return false;
   await saveProjectMetadata(
@@ -235,6 +236,7 @@ async function persistIndexResult(
     effectiveProfile,
     pendingRepairs ? ownsLock : () => ownsLock() && !signal.aborted,
     layouts,
+    previousLayouts,
   );
 
   if (!ownsLock()) {
@@ -262,6 +264,7 @@ async function persistIndexResult(
     effectiveProfile,
     ownsLock,
     layouts,
+    previousLayouts,
   );
   return false;
 }
@@ -293,6 +296,7 @@ interface ChunkAudit {
   pending: Set<string>;
   observed: Map<string, string>;
   layouts: Map<string, string>;
+  previousLayouts: Map<string, string>;
 }
 
 interface PreparedFile {
@@ -343,8 +347,6 @@ async function reconcileHashesWithStoredPoints(
     const hasRecordedLayout = proof?.startsWith(`${hash}:`);
     if (proof && hasRecordedLayout && proof !== `${hash}:${actual}`) {
       pending.add(file);
-      // Keep the evidence even if discovery cannot read this file on this run.
-      layouts.set(file, proof);
     }
     if (!hasRecordedLayout && !observed.has(file) && (interrupted || !hasExistingData)) {
       // Recover old checkpoints that predate layout records. A recorded layout
@@ -361,7 +363,7 @@ async function reconcileHashesWithStoredPoints(
       hashes.set(file, PENDING_CHUNK_REPAIR);
     }
   }
-  return { pending, observed, layouts };
+  return { pending, observed, layouts, previousLayouts };
 }
 
 function verifiedChunkLayout(audit: ChunkAudit, file: string, hash: string | undefined): boolean {
@@ -386,7 +388,7 @@ function chunksNeedingIndex(
   const expectedIds = new Set(chunks.map(chunk => chunk.id));
   for (const id of [...expectedIds].sort()) expected.update(id).update("\n");
   const signature = expected.digest("hex");
-  const legacyLayout = sameContent && !pending && audit.observed.has(relativePath) && signature !== observed
+  const legacyLayout = sameContent && audit.observed.has(relativePath) && (pending || signature !== observed)
     ? new Map(chunkFileContent(absolutePath, relativePath, content, { ...options, lineFallback: true })
         .map(chunk => [chunk.id, chunk.content]))
     : undefined;
@@ -1157,6 +1159,7 @@ async function pruneAlreadyIndexedFiles<T extends PreparedFile>(
           // The stored points exactly match the supported line-based fallback.
           audit.pending.delete(file.relativePath);
           audit.layouts.delete(file.relativePath);
+          audit.previousLayouts.delete(file.relativePath);
         } else {
           repairErrors.push(error.message);
         }
@@ -1588,7 +1591,7 @@ async function indexProjectLocked(
   // Persist the profile before the first vector write.
   await verifyRoot();
   await saveProjectMetadata(collection, resolvedPath, 0, hashes.size - pathsToRepair.size,
-    hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts);
+    hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts, audit.previousLayouts);
   await target?.assertCurrent();
   if (hasExistingData || pathsToRepair.size > 0) {
     onProgress?.(`${chunkedFiles.length} files changed, ${skippedCount} unchanged/skipped`);
@@ -1671,6 +1674,7 @@ async function indexProjectLocked(
         effectiveProfile,
         ownsLock,
         audit.layouts,
+        audit.previousLayouts,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1745,6 +1749,7 @@ async function indexProjectLocked(
       effectiveProfile,
       ownsLock,
       audit.layouts,
+      audit.previousLayouts,
     );
     progress.batchesProcessed = batchNum;
     onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${totalChunksCreated} chunks so far)`);
@@ -1789,6 +1794,7 @@ async function indexProjectLocked(
     signal,
     pathsToRepair.size > 0 || repairErrors.length > 0,
     audit.layouts,
+    audit.previousLayouts,
   );
   if (!canContinue) {
     onProgress?.(`Indexing cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_index to resume.`);
@@ -2100,7 +2106,7 @@ export async function updateProjectIndex(
   }
   await verifyRoot();
   await saveProjectMetadata(collection, resolvedPath, 0, hashes.size - pathsToRepair.size,
-    hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts);
+    hashes, "in-progress", effectiveProfile, ownsLock, audit.layouts, audit.previousLayouts);
   const unchangedCount = currentFiles.length - changedFiles.length;
   onProgress?.(`${changedFiles.length} files changed, ${unchangedCount} unchanged/skipped`);
   const currentFileSet = new Set(
@@ -2184,6 +2190,7 @@ export async function updateProjectIndex(
           effectiveProfile,
           ownsLock,
           audit.layouts,
+          audit.previousLayouts,
         );
         progress.batchesProcessed = batchNum;
         onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -2251,6 +2258,7 @@ export async function updateProjectIndex(
         effectiveProfile,
         ownsLock,
         audit.layouts,
+        audit.previousLayouts,
       );
       progress.batchesProcessed = batchNum;
       onProgress?.(`Batch ${batchNum}/${totalBatches} checkpointed (${chunksCreated} chunks so far)`);
@@ -2296,6 +2304,7 @@ export async function updateProjectIndex(
     signal,
     pathsToRepair.size > 0 || repairErrors.length > 0,
     audit.layouts,
+    audit.previousLayouts,
   );
   if (!canContinue) {
     onProgress?.(`Update cancelled while completing (${chunksCreated} chunks saved). Progress is preserved — re-run codebase_update to resume.`);
