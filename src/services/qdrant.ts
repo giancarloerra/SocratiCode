@@ -1005,6 +1005,22 @@ interface RetainedChunks {
   textById: ReadonlyMap<string, string>;
 }
 
+/** Prove an alternate layout contains exactly its expected points. */
+export async function matchesFileChunkLayout(
+  collection: string, relativePath: string, layout: RetainedChunks, canContinue: () => boolean,
+): Promise<boolean> {
+  const remaining = new Set(layout.textById.keys());
+  for await (const points of scrollPointPages(collection, ["contentHash", "content"],
+    "Verify existing file layout", 1000, "repair", relativePath, canContinue)) {
+    for (const point of points) {
+      const id = String(point.id);
+      if (!remaining.delete(id) || point.payload?.contentHash !== layout.contentHash ||
+        point.payload?.content !== layout.textById.get(id)) return false;
+    }
+  }
+  return canContinue() && remaining.size === 0;
+}
+
 export class MissingRetainedChunks extends Error {
   constructor(relativePath: string, missing: number, total: number, readonly afterPrune: boolean) {
     super(`Cannot repair ${relativePath}: missing current chunks (${missing} of ${total}).`);
@@ -1746,6 +1762,7 @@ export async function saveProjectMetadata(
   // Ownership can change while the metadata and ownership records are read.
   if (ownsLock && !ownsLock()) return;
   await qdrant.upsert(METADATA_COLLECTION, {
+    wait: true,
     points: [
       {
         id,
@@ -1870,18 +1887,21 @@ export async function getProjectMetadata(collName: string): Promise<ProjectMetad
  * Transport, parsing and validation failures propagate, so the caller aborts
  * rather than guessing.
  */
-export async function loadIndexingStatus(collName: string, layouts?: Map<string, string>): Promise<IndexingStatus | null> {
+export async function loadIndexingStatus(
+  collName: string, layouts?: Map<string, string>, previousLayouts?: Map<string, string>,
+): Promise<IndexingStatus | null> {
   const payload = await loadMetadataPayloadReadOnly(collName);
   if (payload === null) return null;
 
-  if (layouts && payload.chunkLayouts !== undefined) {
+  if ((layouts || previousLayouts) && payload.chunkLayouts !== undefined) {
     const stored = JSON.parse(payload.chunkLayouts as string);
     if (!stored || typeof stored.version !== "string") throw new Error("Invalid chunkLayouts metadata");
-    if (stored.version === SOCRATICODE_VERSION) {
+    const destination = stored.version === SOCRATICODE_VERSION ? layouts : previousLayouts;
+    if (destination) {
       if (!stored.files || typeof stored.files !== "object" || Array.isArray(stored.files)) throw new Error("Invalid chunkLayouts file map");
       for (const [file, proof] of Object.entries(stored.files)) {
         if (typeof proof !== "string" || !/^[a-f0-9]{16}:[a-f0-9]{64}$/.test(proof)) throw new Error("Invalid chunk layout fingerprint");
-        layouts.set(file, proof);
+        destination.set(file, proof);
       }
     }
   }

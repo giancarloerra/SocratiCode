@@ -49,6 +49,7 @@ vi.mock("../../src/services/embeddings.js", async (importOriginal) => {
 });
 
 const { collectionName, contextCollectionName, graphCollectionName, projectIdFromPath } = await import("../../src/config.js");
+const { QDRANT_COLLECTION_PREFIX } = await import("../../src/constants.js");
 const { ensureQdrantReady } = await import("../../src/services/docker.js");
 const { chunkFileContent, getIndexingProgress, getLastCompleted, hashContent, indexProject, requestCancellation, updateProjectIndex } = await import("../../src/services/indexer.js");
 const { generateEmbeddings } = await import("../../src/services/embeddings.js");
@@ -358,7 +359,10 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
         expect((await points("other.txt")).map(point => point.payload?.content)).toEqual(["edited independent source"]);
         expect(await points("removed.txt")).toEqual([]);
         expect(await points("kept.txt")).toEqual(kept);
-        expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent(source));
+        const checkpoint = await loadProjectHashes(collection);
+        expect(checkpoint?.get(file)).toBe(hashContent(source));
+        expect(checkpoint?.get("other.txt")).toBe(hashContent("edited independent source"));
+        expect(checkpoint?.has("removed.txt")).toBe(false);
       }
     } finally {
       await cleanupTestCollections(project);
@@ -378,6 +382,7 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       await writeFiles(project, { [file]: newer });
       const qdrant = await import("../../src/services/qdrant.js");
       const upsert = qdrant.upsertPreEmbeddedChunks;
+      const checkpoint = vi.spyOn(getClient(), "upsert");
       const interrupted = vi.spyOn(qdrant, "upsertPreEmbeddedChunks").mockImplementationOnce(async (...args) => {
         await upsert(...args);
         throw new Error("stopped before the replacement was checkpointed");
@@ -385,8 +390,11 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       try {
         await expect(run(project)).rejects.toThrow(/stopped before the replacement was checkpointed/);
         expect(interrupted).toHaveBeenCalledTimes(1);
+        const metadataWrite = checkpoint.mock.calls.find(([name]) => name === `${QDRANT_COLLECTION_PREFIX}socraticode_metadata`);
+        expect(metadataWrite?.[1].wait).toBe(true);
       } finally {
         interrupted.mockRestore();
+        checkpoint.mockRestore();
       }
       expect((await points()).map(point => point.payload?.content)).toEqual([newer]);
       await writeFiles(project, { [file]: original });
@@ -394,6 +402,61 @@ describe.skipIf(!shouldRun)("recovery from an interrupted update", () => {
       expect((await points()).map(point => point.payload?.content)).toEqual([original]);
       expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent(original));
       expect(await loadIndexingStatus(collection)).toBe("completed");
+    } finally {
+      await cleanupTestCollections(project);
+    }
+  });
+
+  it.each(["all missing", "partly missing", "legacy without a layout"] as const)("reports an incomplete saved file with %s after reopening metadata", async state => {
+    const project = path.join(root, "old-layout-record");
+    const file = "tracked.txt";
+    const content = Array.from({ length: 190 }, (_, i) => `Current line ${i}.`).join("\n");
+    const collection = collectionName(projectIdFromPath(project));
+    const metadata = `${QDRANT_COLLECTION_PREFIX}socraticode_metadata`;
+    const client = getClient();
+    const points = async () => (await client.scroll(collection, {
+      filter: { must: [{ key: "relativePath", match: { value: file } }] }, with_payload: true, with_vector: true, limit: 10,
+    })).points;
+    try {
+      await writeFiles(project, { [file]: content, "control.txt": "other current source" });
+      await indexProject(project);
+      const initially = await points();
+      expect(initially.length).toBeGreaterThan(1);
+      await client.delete(collection, {
+        points: (state === "all missing" ? initially : initially.slice(1)).map(point => point.id), wait: true,
+      });
+      const before = await points();
+      if (state === "legacy without a layout") {
+        const hashes = await loadProjectHashes(collection);
+        const profile = await loadProjectEffectiveProfile(collection);
+        if (!hashes || !profile) throw new Error("Expected the original index checkpoint");
+        await saveProjectMetadata(collection, project, 2, 2, hashes, "completed", profile);
+      } else {
+        await expect(updateProjectIndex(project)).rejects.toThrow(/tracked\.txt.+missing current chunks/);
+        const { points: [record] } = await client.scroll(metadata, {
+          limit: 1, with_payload: true,
+          filter: { must: [{ key: "collectionName", match: { value: collection } }] },
+        });
+        if (typeof record?.payload?.chunkLayouts !== "string") throw new Error("Expected an incomplete file's layout record");
+        const old = JSON.parse(record.payload.chunkLayouts);
+        await client.setPayload(metadata, { wait: true, points: [record.id],
+          payload: { chunkLayouts: JSON.stringify({ ...old, version: `${old.version}-previous` }) } });
+        if (state === "all missing") {
+          const read = fsp.readFile.bind(fsp);
+          const unavailable = vi.spyOn(fsp, "readFile").mockImplementation((name, ...args) => {
+            if (name === path.join(project, file)) return Promise.reject(new Error("tracked source temporarily unreadable"));
+            return read(name, ...args);
+          });
+          try {
+            await expect(updateProjectIndex(project)).rejects.toThrow(/tracked source temporarily unreadable/);
+          } finally {
+            unavailable.mockRestore();
+          }
+        }
+      }
+      await expect(updateProjectIndex(project)).rejects.toThrow(/tracked\.txt.+missing current chunks/);
+      expect(await points()).toEqual(before);
+      expect((await loadProjectHashes(collection))?.get(file)).toBe(hashContent(content));
     } finally {
       await cleanupTestCollections(project);
     }

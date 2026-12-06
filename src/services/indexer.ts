@@ -64,6 +64,7 @@ import {
   loadProjectEffectiveProfile,
   loadProjectHashes,
   MissingRetainedChunks,
+  matchesFileChunkLayout,
   pruneSupersededFileChunks,
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
@@ -300,7 +301,7 @@ interface PreparedFile {
   contentHash: string;
   chunks: FileChunk[];
   pruneOnly: boolean;
-  legacyLayout: boolean;
+  legacyLayout?: ReadonlyMap<string, string>;
 }
 
 const EMPTY_CHUNK_LAYOUT = createHash("sha256").digest("hex");
@@ -312,13 +313,15 @@ async function reconcileHashesWithStoredPoints(
   const pending = new Set<string>();
   const observed = new Map<string, string>();
   const layouts = new Map<string, string>();
+  const previousLayouts = new Map<string, string>();
   for (const [file, hash] of hashes) {
     if (hash === PENDING_CHUNK_REPAIR || hash === STORED_ONLY_CHUNK_REPAIR) pending.add(file);
   }
   // Only an expected empty layout proves that a tracked file needs no points.
   // Older in-progress manifests can retain an ordinary hash after a deletion.
   const hasManifestOrPoints = hashes.size > 0 || hasExistingData;
-  const interrupted = hasManifestOrPoints && await loadIndexingStatus(collection, collectionExists ? layouts : undefined) === "in-progress";
+  const interrupted = hasManifestOrPoints &&
+    await loadIndexingStatus(collection, collectionExists ? layouts : undefined, collectionExists ? previousLayouts : undefined) === "in-progress";
   if (collectionExists && hasManifestOrPoints) {
     const streams = new Map<string, Hash>();
     await listIndexedFilePaths(collection, undefined, (file, storedHash, id) => {
@@ -333,11 +336,17 @@ async function reconcileHashesWithStoredPoints(
     for (const [file, stream] of streams) observed.set(file, stream.digest("hex"));
   }
   for (const [file, hash] of hashes) {
-    const proof = layouts.get(file);
+    // An older layout can establish that points were lost without being used
+    // as a shortcut for validating the current chunker.
+    const proof = layouts.get(file) ?? previousLayouts.get(file);
     const actual = observed.get(file) ?? EMPTY_CHUNK_LAYOUT;
-    const hasCurrentLayout = proof?.startsWith(`${hash}:`);
-    if (hasCurrentLayout && proof !== `${hash}:${actual}`) pending.add(file);
-    if (!hasCurrentLayout && !observed.has(file) && (interrupted || !hasExistingData)) {
+    const hasRecordedLayout = proof?.startsWith(`${hash}:`);
+    if (proof && hasRecordedLayout && proof !== `${hash}:${actual}`) {
+      pending.add(file);
+      // Keep the evidence even if discovery cannot read this file on this run.
+      layouts.set(file, proof);
+    }
+    if (!hasRecordedLayout && !observed.has(file) && (interrupted || !hasExistingData)) {
       // Recover old checkpoints that predate layout records. A recorded layout
       // with missing points stays report-only unless a replacement was pending.
       pending.add(file);
@@ -369,14 +378,18 @@ function chunksNeedingIndex(
   const pending = audit.pending.has(relativePath);
   if (sameContent && !pending && verifiedChunkLayout(audit, relativePath, contentHash)) return null;
 
-  const chunks = chunkFileContent(absolutePath, relativePath, content, {
+  const options = {
     maxChunkChars: profile.maxChunkChars, extensionLanguageMap, indexFormatVersion: profile.indexFormatVersion,
-  });
+  };
+  const chunks = chunkFileContent(absolutePath, relativePath, content, options);
   const expected = createHash("sha256");
   const expectedIds = new Set(chunks.map(chunk => chunk.id));
   for (const id of [...expectedIds].sort()) expected.update(id).update("\n");
   const signature = expected.digest("hex");
-  const legacyLayout = sameContent && !pending && audit.observed.has(relativePath) && signature !== observed;
+  const legacyLayout = sameContent && !pending && audit.observed.has(relativePath) && signature !== observed
+    ? new Map(chunkFileContent(absolutePath, relativePath, content, { ...options, lineFallback: true })
+        .map(chunk => [chunk.id, chunk.content]))
+    : undefined;
   audit.layouts.set(relativePath, `${contentHash}:${signature}`);
   if (sameContent) {
     if (!pending && signature === observed) return null;
@@ -815,6 +828,7 @@ export function chunkFileContent(
     maxChunkChars?: number;
     extensionLanguageMap?: Map<string, string>;
     indexFormatVersion?: number;
+    lineFallback?: boolean;
   } = {},
 ): FileChunk[] {
   const maxChunkChars = options.maxChunkChars ?? MAX_CHUNK_CHARS;
@@ -871,7 +885,7 @@ export function chunkFileContent(
 
   // Try AST-aware chunking for supported languages and mixed Elixir templates.
   const astLang = getAstGrepLang(ext, extensionLanguageMap);
-  const regions = isElixirTemplateExtension(ext)
+  const regions = options.lineFallback ? [] : isElixirTemplateExtension(ext)
     ? (analyzeElixirTemplate(content, ext)?.regions ?? [])
     : astLang ? findAstBoundaries(content, astLang) : [];
 
@@ -1137,9 +1151,10 @@ async function pruneAlreadyIndexedFiles<T extends PreparedFile>(
         audit.pending.delete(file.relativePath);
       } catch (error) {
         if (!(error instanceof MissingRetainedChunks)) throw error;
-        if (file.legacyLayout && !error.afterPrune) {
-          // An older parser can produce a different valid layout for the same
-          // revision. There was neither a stale hash nor a contrary layout record.
+        const legacyLayout = file.legacyLayout;
+        if (legacyLayout && !error.afterPrune && await matchesFileChunkLayout(collection, file.relativePath,
+          { contentHash: file.contentHash, textById: legacyLayout }, canDelete)) {
+          // The stored points exactly match the supported line-based fallback.
           audit.pending.delete(file.relativePath);
           audit.layouts.delete(file.relativePath);
         } else {
