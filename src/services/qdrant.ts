@@ -6,6 +6,7 @@ import path from "node:path";
 import { QdrantClient } from "@qdrant/js-client-rest";
 import { PENDING_CHUNK_REPAIR, QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION, STORED_ONLY_CHUNK_REPAIR } from "../constants.js";
 import type { ArtifactIndexState, CodeGraph, FileChunk, SearchResult } from "../types.js";
+import { toWellFormedText, truncateToCharCap } from "./chunk-split.js";
 import { getEmbeddingConfig } from "./embedding-config.js";
 import { generateEmbeddings, generateQueryEmbedding, prepareDocumentText } from "./embeddings.js";
 import type { GraphInputRecord } from "./graph-inputs.js";
@@ -801,14 +802,14 @@ export async function upsertChunks(
     vector: {
       dense: embeddings[i],
       bm25: {
-        text: texts[i],
+        text: toWellFormedText(texts[i]),
         model: "qdrant/bm25",
       },
     },
     payload: {
       filePath: chunk.filePath,
       relativePath: chunk.relativePath,
-      content: chunk.content,
+      content: toWellFormedText(chunk.content),
       startLine: chunk.startLine,
       endLine: chunk.endLine,
       language: chunk.language,
@@ -865,13 +866,16 @@ export async function upsertPreEmbeddedChunks(
     vector: {
       dense: p.vector,
       bm25: {
-        text: p.bm25Text.length > MAX_BM25_TEXT_CHARS
-          ? p.bm25Text.slice(0, MAX_BM25_TEXT_CHARS)
-          : p.bm25Text,
+        // Qdrant rejects a body holding a lone surrogate, which a UTF-16 cut
+        // anywhere upstream can leave behind; see toWellFormedText.
+        text: toWellFormedText(truncateToCharCap(p.bm25Text, MAX_BM25_TEXT_CHARS)),
         model: "qdrant/bm25",
       },
     },
-    payload: p.payload,
+    payload:
+      typeof p.payload.content === "string"
+        ? { ...p.payload, content: toWellFormedText(p.payload.content) }
+        : p.payload,
   }));
 
   let totalSkipped = 0;

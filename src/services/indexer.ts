@@ -30,6 +30,7 @@ import {
   continuationId,
   SPLITTING_INDEX_FORMAT_VERSION,
   splitTextToCharCap,
+  truncateToCharCap,
   uuidFromSeed,
 } from "./chunk-split.js";
 import { ensureDynamicLanguages, gdscriptParserAvailable, getAstGrepLang, rebuildGraph, removeGraph, shouldRebuildGraph } from "./code-graph.js";
@@ -640,7 +641,7 @@ function splitToCharCap(
     return chunks
       .map((c) =>
         c.content.length > maxChunkChars
-          ? { ...c, content: c.content.substring(0, maxChunkChars) }
+          ? { ...c, content: truncateToCharCap(c.content, maxChunkChars) }
           : c,
       )
       .filter((c) => c.content.trim().length > 0);
