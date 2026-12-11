@@ -138,6 +138,69 @@ Check graph build status and progress.
 
 ---
 
+## codebase_impact
+
+Find what depends on a file or symbol before changing it. The four symbol-graph tools in this reference use the graph created by `codebase_index` or `codebase_graph_build`.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `projectPath` | string | no | cwd | Absolute path to the project directory |
+| `target` | string | if `symbolId` is omitted | — | Relative file path or symbol name |
+| `file` | string | no | — | File hint to disambiguate a symbol |
+| `symbolId` | string | if `target` is omitted | — | Exact symbol ID, as shown in ambiguous results |
+| `depth` | number | no | 3 | Maximum dependency hops (up to 10) |
+| `limit` | positive integer | no | all | Maximum candidates to display when a symbol is ambiguous |
+
+**Returns:** Impacted files grouped by dependency hop, or candidate symbols when the target is ambiguous.
+
+---
+
+## codebase_flow
+
+Trace calls forward from a symbol. Omit `entrypoint` to discover ranked candidate entry points.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `projectPath` | string | no | cwd | Absolute path to the project directory |
+| `entrypoint` | string | no | — | Symbol name to trace |
+| `file` | string | no | — | Relative file path to disambiguate the entry point |
+| `depth` | number | no | 5 | Maximum call depth (up to 10) |
+| `limit` | positive integer | no | all | Maximum candidates to display when the entry point is ambiguous |
+
+**Returns:** A call tree, a ranked entry-point list, or candidate files for an ambiguous entry point.
+
+---
+
+## codebase_symbol
+
+Inspect a symbol’s definitions, callers, and callees.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `projectPath` | string | no | cwd | Absolute path to the project directory |
+| `name` | string | yes | — | Symbol name |
+| `file` | string | no | — | File hint to disambiguate the name |
+| `limit` | positive integer | no | all | Maximum matching definitions to resolve |
+
+**Returns:** Definition locations and kinds, incoming callers, and outgoing callees with confidence levels.
+
+---
+
+## codebase_symbols
+
+List symbols in a file or find matches by name across the project.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `projectPath` | string | no | cwd | Absolute path to the project directory |
+| `file` | string | no | — | Relative file path to list its symbols |
+| `query` | string | no | — | Substring to match against symbol names |
+| `limit` | number | no | 200 | Maximum results |
+
+**Returns:** Symbol kinds, qualified names, and file and line locations.
+
+---
+
 ## codebase_context
 
 List all context artifacts defined in `.socraticodecontextartifacts.json`.

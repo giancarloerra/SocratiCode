@@ -82,6 +82,10 @@ Run `codebase_context` early to see what's available. Use `codebase_context_sear
 | Visualise module structure (text / Mermaid) | `codebase_graph_visualize` |
 | User asks for a visual / interactive / shareable graph | `codebase_graph_visualize mode="interactive"` |
 | Check graph build status | `codebase_graph_status` |
+| See what depends on a file or symbol before changing it | `codebase_impact` |
+| Trace calls forward or discover entry points | `codebase_flow` (omit `entrypoint` to discover candidates) |
+| Find a symbol’s definition, callers, and callees | `codebase_symbol` |
+| List symbols in a file or find them by name | `codebase_symbols` |
 | Verify index is up to date | `codebase_status` |
 | Discover available schemas, specs, configs | `codebase_context` |
 | Find database tables, API endpoints, infra configs | `codebase_context_search` |

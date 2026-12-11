@@ -43,6 +43,7 @@ Never open a file just to check if it's relevant. Always search first.
 
 **Search:** `codebase_search` (hybrid semantic + keyword), `codebase_status`
 **Graph:** `codebase_graph_query`, `codebase_graph_stats`, `codebase_graph_circular`, `codebase_graph_visualize`, `codebase_graph_status`
+**Symbol graph:** `codebase_impact` (dependents), `codebase_flow` (forward calls and entry points), `codebase_symbol` (definitions, callers, and callees), `codebase_symbols` (symbol discovery)
 **Context:** `codebase_context`, `codebase_context_search`
 **Info:** `codebase_about`
 
