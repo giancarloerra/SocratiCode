@@ -47,10 +47,10 @@ function saveProject(ownsLock?: () => boolean): Promise<void> {
   );
 }
 
-const SAVES: Array<[string, () => Promise<void>]> = [
-  ["saveProjectMetadata", () => saveProject()],
-  ["saveGraphData", () => saveGraphData("codegraph_x", "/project", { nodes: [], edges: [] }, {} as never)],
-  ["saveContextMetadata", () => saveContextMetadata("context_x", "/project", [], requestedIndexProfile("context"))],
+const SAVES: Array<[name: string, attempts: number, save: () => Promise<void>]> = [
+  ["saveProjectMetadata", 2, () => saveProject()],
+  ["saveGraphData", 1, () => saveGraphData("codegraph_x", "/project", { nodes: [], edges: [] }, {} as never)],
+  ["saveContextMetadata", 1, () => saveContextMetadata("context_x", "/project", [], requestedIndexProfile("context"))],
 ];
 
 const STORED = [{ payload: { fileHashes: '{"a.ts":"hash"}', indexingStatus: "in-progress", graphInputs: "{}" } }];
@@ -73,15 +73,9 @@ describe("metadata requests on a connection Qdrant already closed", () => {
     vi.unstubAllEnvs();
   });
 
-  it.each(["UND_ERR_SOCKET", "EPIPE", "ECONNRESET"])("sends the project write once more after %s", async (code) => {
+  it.each(["UND_ERR_SOCKET", "EPIPE", "ECONNRESET"])("repeats the identical project write after %s", async (code) => {
     client.upsert.mockRejectedValueOnce(transportError(code));
     await saveProject(() => true);
-    expect(client.upsert).toHaveBeenCalledTimes(2);
-  });
-
-  it.each(SAVES)("%s repeats the identical upsert", async (_name, save) => {
-    client.upsert.mockRejectedValueOnce(transportError("UND_ERR_SOCKET"));
-    await save();
     expect(client.upsert).toHaveBeenCalledTimes(2);
     expect(client.upsert.mock.calls[1]).toEqual(client.upsert.mock.calls[0]);
   });
@@ -102,12 +96,12 @@ describe("metadata requests on a connection Qdrant already closed", () => {
     expect(client.upsert).toHaveBeenCalledTimes(1);
   });
 
-  it.each(SAVES)("%s names itself and the socket error when the second attempt fails", async (name, save) => {
+  it.each(SAVES)("%s names itself and the socket error after %i failed attempt(s)", async (name, attempts, save) => {
     client.upsert.mockRejectedValue(transportError("UND_ERR_SOCKET"));
     await expect(save()).rejects.toThrow(
       new RegExp(`^${name}\\(.*\\) failed: fetch failed: other side closed \\[UND_ERR_SOCKET\\]$`),
     );
-    expect(client.upsert).toHaveBeenCalledTimes(2);
+    expect(client.upsert).toHaveBeenCalledTimes(attempts);
   });
 
   it("loadIndexingStatus names itself and the socket error when the second attempt fails", async () => {
@@ -118,7 +112,7 @@ describe("metadata requests on a connection Qdrant already closed", () => {
     expect(client.retrieve).toHaveBeenCalledTimes(2);
   });
 
-  it.each(SAVES)("%s names itself and the socket error when its ownership read fails", async (name, save) => {
+  it.each(SAVES)("%s names itself and the socket error when its ownership read fails", async (name, _attempts, save) => {
     vi.stubEnv("SOCRATICODE_AUTO_CLEANUP", "local");
     client.retrieve.mockRejectedValue(transportError("UND_ERR_SOCKET"));
     await expect(save()).rejects.toThrow(

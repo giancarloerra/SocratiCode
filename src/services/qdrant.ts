@@ -1670,24 +1670,14 @@ async function loadMetadataPayloadReadOnly(
   }
 }
 
-/**
- * Write one metadata point, sending the identical request once more if Qdrant
- * had already closed the connection. Returns false without sending when
- * `ownsLock` reports, before either attempt, that the writer lost its lock.
- * Throws an error naming `operation` and the underlying cause.
- */
+/** Write one metadata point in a single attempt. Throws an error naming `operation` and the underlying cause. */
 async function upsertMetadataPoint(
   operation: string,
   collName: string,
   request: Parameters<QdrantClient["upsert"]>[1],
-  ownsLock?: () => boolean,
-): Promise<boolean> {
+): Promise<void> {
   try {
-    return await retryOnClosedSocket(operation, async () => {
-      if (ownsLock && !ownsLock()) return false;
-      await getClient().upsert(METADATA_COLLECTION, request);
-      return true;
-    });
+    await getClient().upsert(METADATA_COLLECTION, request);
   } catch (err) {
     throw wrapQdrantError(operation, { collName }, err);
   }
@@ -1800,7 +1790,7 @@ export async function saveProjectMetadata(
     }
   }
 
-  const saved = await upsertMetadataPoint("saveProjectMetadata", collName, {
+  const request = {
     wait: true,
     points: [
       {
@@ -1823,7 +1813,12 @@ export async function saveProjectMetadata(
         },
       },
     ],
-  }, ownsLock);
+  };
+  const saved = await retryOnClosedSocket("saveProjectMetadata", async () => {
+    if (ownsLock && !ownsLock()) return false;
+    await upsertMetadataPoint("saveProjectMetadata", collName, request);
+    return true;
+  });
   if (!saved) return;
   locallyCreatedCollections.delete(collName);
 
