@@ -1755,7 +1755,13 @@ function profileFromPayload(
   return parseEffectiveIndexProfile(parsed, kind);
 }
 
-/** Save project metadata and file hashes while the calling writer still owns its lock. */
+/**
+ * Save project metadata and file hashes while `ownsLock` returns true. Returns
+ * without writing if it returns false before the first attempt. A write that
+ * failed on a closed connection is repeated once if `ownsLock` still returns
+ * true and the project's collection exists; otherwise its error is thrown. An
+ * error looking up the collection is thrown in its place.
+ */
 export async function saveProjectMetadata(
   collName: string,
   projectPath: string,
@@ -1768,7 +1774,8 @@ export async function saveProjectMetadata(
   expectedLayouts?: ReadonlyMap<string, string>,
   previousLayouts?: ReadonlyMap<string, string>,
 ): Promise<void> {
-  if (ownsLock && !ownsLock()) return;
+  const mayWrite = () => !ownsLock || ownsLock();
+  if (!mayWrite()) return;
   await ensureMetadataCollection();
   const id = metadataPointId(collName);
   const ownership = await localOwnershipPayload("saveProjectMetadata", collName, projectPath);
@@ -1814,12 +1821,15 @@ export async function saveProjectMetadata(
       },
     ],
   };
-  const saved = await retryOnClosedSocket("saveProjectMetadata", async () => {
-    if (ownsLock && !ownsLock()) return false;
-    await upsertMetadataPoint("saveProjectMetadata", collName, request);
-    return true;
-  });
-  if (!saved) return;
+  // Ownership can change while the metadata and ownership records are read.
+  if (!mayWrite()) return;
+  await retryOnClosedSocket(
+    "saveProjectMetadata",
+    () => upsertMetadataPoint("saveProjectMetadata", collName, request),
+    async (writeError) => {
+      if (!mayWrite() || !(await getCollectionInfo(collName)) || !mayWrite()) throw writeError;
+    },
+  );
   locallyCreatedCollections.delete(collName);
 
   logger.info("Saved project metadata", { collName, projectPath, filesTotal, filesIndexed, indexingStatus });

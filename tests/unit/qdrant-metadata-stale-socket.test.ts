@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const client = vi.hoisted(() => ({
   getCollections: vi.fn(),
   createPayloadIndex: vi.fn(),
+  getCollection: vi.fn(),
   retrieve: vi.fn(),
   upsert: vi.fn(),
 }));
@@ -13,6 +14,7 @@ vi.mock("@qdrant/js-client-rest", () => ({
   QdrantClient: class {
     getCollections = client.getCollections;
     createPayloadIndex = client.createPayloadIndex;
+    getCollection = client.getCollection;
     retrieve = client.retrieve;
     upsert = client.upsert;
   },
@@ -47,6 +49,8 @@ function saveProject(ownsLock?: () => boolean): Promise<void> {
   );
 }
 
+const PROJECT_WRITE_ERROR = "saveProjectMetadata(collName=codebase_x) failed: fetch failed: other side closed [UND_ERR_SOCKET]";
+
 const SAVES: Array<[name: string, attempts: number, save: () => Promise<void>]> = [
   ["saveProjectMetadata", 2, () => saveProject()],
   ["saveGraphData", 1, () => saveGraphData("codegraph_x", "/project", { nodes: [], edges: [] }, {} as never)],
@@ -65,6 +69,7 @@ describe("metadata requests on a connection Qdrant already closed", () => {
   beforeEach(() => {
     client.getCollections.mockReset().mockResolvedValue({ collections: [{ name: "socraticode_metadata" }] });
     client.createPayloadIndex.mockReset().mockResolvedValue(true);
+    client.getCollection.mockReset().mockResolvedValue({ points_count: 0, status: "green" });
     client.retrieve.mockReset().mockResolvedValue(STORED);
     client.upsert.mockReset().mockResolvedValue({ status: "completed" });
   });
@@ -73,7 +78,7 @@ describe("metadata requests on a connection Qdrant already closed", () => {
     vi.unstubAllEnvs();
   });
 
-  it.each(["UND_ERR_SOCKET", "EPIPE", "ECONNRESET"])("repeats the identical project write after %s", async (code) => {
+  it.each(["UND_ERR_SOCKET", "EPIPE", "ECONNRESET"])("repeats the identical project write after %s when the collection exists but is empty", async (code) => {
     client.upsert.mockRejectedValueOnce(transportError(code));
     await saveProject(() => true);
     expect(client.upsert).toHaveBeenCalledTimes(2);
@@ -86,13 +91,35 @@ describe("metadata requests on a connection Qdrant already closed", () => {
     expect(client.retrieve).toHaveBeenCalledTimes(2);
   });
 
-  it("does not repeat the project write once the lock is lost", async () => {
+  it("fails without repeating the project write or looking up the collection when the lock is lost during the write", async () => {
     let ownsLock = true;
     client.upsert.mockImplementationOnce(async () => {
       ownsLock = false;
       throw transportError("UND_ERR_SOCKET");
     });
-    await saveProject(() => ownsLock);
+    await expect(saveProject(() => ownsLock)).rejects.toThrow(PROJECT_WRITE_ERROR);
+    expect(client.getCollection).not.toHaveBeenCalled();
+    expect(client.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails without repeating the project write when the lock is lost during the collection lookup", async () => {
+    let ownsLock = true;
+    client.upsert.mockRejectedValueOnce(transportError("UND_ERR_SOCKET"));
+    client.getCollection.mockImplementationOnce(async () => {
+      ownsLock = false;
+      return { points_count: 1, status: "green" };
+    });
+    await expect(saveProject(() => ownsLock)).rejects.toThrow(PROJECT_WRITE_ERROR);
+    expect(client.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["is gone", 404, PROJECT_WRITE_ERROR],
+    ["cannot be looked up", 500, "getCollectionInfo(collection=codebase_x) failed [status 500]: lookup failed"],
+  ])("fails without repeating the project write when the collection %s", async (_case, status, message) => {
+    client.upsert.mockRejectedValueOnce(transportError("UND_ERR_SOCKET"));
+    client.getCollection.mockRejectedValueOnce(Object.assign(new Error("lookup failed"), { status }));
+    await expect(saveProject(() => true)).rejects.toThrow(message);
     expect(client.upsert).toHaveBeenCalledTimes(1);
   });
 

@@ -16,14 +16,20 @@ function closedSocketCode(err: unknown): string | undefined {
 /**
  * Run a Qdrant request, and run it once more if it failed on a connection the
  * server had already closed. Every other failure, and a second failure,
- * propagate unchanged.
+ * propagate unchanged. `beforeRetry` receives the first error ahead of the
+ * second attempt; if it throws, its error propagates and nothing is resent.
  */
-export async function retryOnClosedSocket<T>(operation: string, request: () => Promise<T>): Promise<T> {
+export async function retryOnClosedSocket<T>(
+  operation: string,
+  request: () => Promise<T>,
+  beforeRetry?: (err: unknown) => Promise<void>,
+): Promise<T> {
   try {
     return await request();
   } catch (err) {
     const code = closedSocketCode(err);
     if (!code) throw err;
+    await beforeRetry?.(err);
     logger.warn("Qdrant request hit a connection the server had closed; retrying once", { operation, code });
     return request();
   }
