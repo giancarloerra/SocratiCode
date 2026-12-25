@@ -55,7 +55,7 @@ import {
   searchChunksWithFilter,
   upsertPreEmbeddedChunks,
 } from "./qdrant.js";
-import { assertNoReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
+import { assertNoReclamationBarrier, type ReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
 
 /**
  * Context tools historically provisioned Ollama but did not preflight external
@@ -968,13 +968,14 @@ export async function searchArtifacts(
 /**
  * Remove all context artifacts for a project.
  */
-export async function removeAllArtifacts(projectPath: string): Promise<void> {
+export async function removeAllArtifacts(projectPath: string, barrier?: ReclamationBarrier): Promise<void> {
   const resolvedProject = path.resolve(projectPath);
-  const projectId = projectIdFromPath(resolvedProject);
+  const projectId = barrier?.projectId ?? projectIdFromPath(resolvedProject);
   const collection = contextCollectionName(projectId);
 
   await deleteCollection(collection);
-  await deleteContextMetadata(collection);
+  barrier?.assertHeld();
+  await deleteContextMetadata(collection, barrier);
 
   logger.info("Removed all context artifacts", { projectPath: resolvedProject });
 }

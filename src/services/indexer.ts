@@ -2523,23 +2523,18 @@ export async function removeProjectIndex(projectPath: string): Promise<void> {
   // A writer can outlive the stop timeout or start between the last check and deletion.
   const barrier = await acquireReclamationBarrier(projectId);
   if (!barrier) {
-    throw new ReclamationBarrierError(projectId, "cannot remove index without all local writer locks. Wait for local operations to finish and retry.");
+    throw new ReclamationBarrierError(projectId, "cannot remove index without all local writer locks. Retry after local operations finish. Refresh may have stopped. If keeping the index, run codebase_update and check codebase_status.");
   }
-  const checkLock = () => {
-    if (barrier.isCompromised()) {
-      throw new ReclamationBarrierError(projectId, "removal lock lost. Removal may be incomplete. Retry when local operations have stopped.");
-    }
-  };
   try {
-    checkLock();
+    barrier.assertHeld();
     await deleteCollection(collection);
-    checkLock();
-    await deleteProjectMetadata(collection);
-    checkLock();
-    await removeGraph(resolvedPath);
-    checkLock();
-    await removeAllArtifacts(resolvedPath);
-    checkLock();
+    barrier.assertHeld();
+    await deleteProjectMetadata(collection, barrier);
+    barrier.assertHeld();
+    await removeGraph(resolvedPath, barrier);
+    barrier.assertHeld();
+    await removeAllArtifacts(resolvedPath, barrier);
+    barrier.assertHeld();
     invalidateProjectHashesForIdentity(projectId);
   } finally {
     await barrier.release();

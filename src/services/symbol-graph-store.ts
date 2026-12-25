@@ -36,6 +36,7 @@ import type {
 import { retryOnClosedSocket } from "./closed-socket-retry.js";
 import { logger } from "./logger.js";
 import { getClient, isAlreadyExistsError } from "./qdrant.js";
+import type { ReclamationBarrier } from "./reclamation-barrier.js";
 
 type SymbolStoreClient = Pick<
   QdrantClient,
@@ -50,12 +51,15 @@ type SymbolStoreClient = Pick<
  * same end state; a repeated `createCollection` answers "already exists", and
  * its caller must accept that reply.
  */
-function storeClient(): SymbolStoreClient {
+function storeClient(barrier?: ReclamationBarrier): SymbolStoreClient {
   const qdrant = getClient();
   return {
     getCollections: (...args) => retryOnClosedSocket("getCollections", () => qdrant.getCollections(...args)),
     createCollection: (...args) => retryOnClosedSocket("createCollection", () => qdrant.createCollection(...args)),
-    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => qdrant.deleteCollection(...args)),
+    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => {
+      barrier?.assertHeld();
+      return qdrant.deleteCollection(...args);
+    }),
     upsert: (...args) => retryOnClosedSocket("upsert", () => qdrant.upsert(...args)),
     retrieve: (...args) => retryOnClosedSocket("retrieve", () => qdrant.retrieve(...args)),
     delete: (...args) => retryOnClosedSocket("delete", () => qdrant.delete(...args)),
@@ -1319,8 +1323,8 @@ export async function cleanStaleGenerations(
 // ── Bulk delete ──────────────────────────────────────────────────────────
 
 /** Delete all symbol-graph data for a project (best-effort). */
-export async function deleteSymbolGraphData(projectId: string): Promise<void> {
-  const qdrant = storeClient();
+export async function deleteSymbolGraphData(projectId: string, barrier?: ReclamationBarrier): Promise<void> {
+  const qdrant = storeClient(barrier);
   const names = [
     symgraphMetaCollectionName(projectId),
     symgraphFileCollectionName(projectId),
@@ -1333,6 +1337,7 @@ export async function deleteSymbolGraphData(projectId: string): Promise<void> {
         await qdrant.deleteCollection(name);
         collectionsReady.delete(name);
       } catch (err) {
+        if (barrier?.isCompromised()) throw err;
         logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
           name,
           error: err instanceof Error ? err.message : String(err),

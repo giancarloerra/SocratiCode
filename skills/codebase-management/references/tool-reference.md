@@ -60,6 +60,8 @@ Remove a project's entire index from the vector database.
 - Waits for in-flight graph builds to finish before deletion
 - May refuse if indexing batch can't drain within 5 minutes (retry after)
 - Requires exclusive access to the local writer locks during removal. If another process still holds a lock, wait for it to finish and retry.
+- If removal is refused, refresh may already have stopped. To keep the index, run `codebase_update` and check `codebase_status`. In manual mode, restart a previously running watcher with `codebase_watch` and `action: "start"`.
+- For a shared index, stop writes on the other hosts before removal. Locks apply only on the current host.
 
 ---
 

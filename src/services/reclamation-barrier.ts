@@ -50,6 +50,8 @@ export async function withWriterLock<T>(projectId: string, operation: WriterOper
 }
 
 export interface ReclamationBarrier {
+  readonly projectId: string;
+  assertHeld(): void;
   /** True once proper-lockfile reported any barrier lock lost; the delete must not proceed. */
   isCompromised(): boolean;
   release(): Promise<void>;
@@ -85,6 +87,8 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
         },
         projectId,
         false,
+        // Older clients signal the PID in an index or watch lock without checking for reclamation.
+        operation !== "index" && operation !== "watch",
       );
     } catch (err) {
       logger.warn("Reclamation barrier lock acquisition threw", {
@@ -101,6 +105,12 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
   }
 
   return {
+    projectId,
+    assertHeld() {
+      if (compromised) {
+        throw new ReclamationBarrierError(projectId, "removal lock lost. Removal may be incomplete. Retry when local operations have stopped.");
+      }
+    },
     isCompromised: () => compromised,
     release: undo,
   };
