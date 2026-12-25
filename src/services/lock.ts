@@ -302,7 +302,8 @@ export async function getLockHolderPid(projectPath: string, operation: string): 
  */
 export async function terminateLockHolder(projectPath: string, operation: string): Promise<{ terminated: boolean; pid: number | null }> {
   const pid = await getLockHolderPid(projectPath, operation);
-  if (pid === null) {
+  // Removal holds the index and watch locks too. Never signal the process protecting deletion.
+  if (pid === null || pid === (await getLockHolderPid(projectPath, "prune"))) {
     return { terminated: false, pid: null };
   }
 

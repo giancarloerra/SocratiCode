@@ -216,6 +216,20 @@ describe("lock", () => {
   });
 
   describe("terminateLockHolder", () => {
+    it("does not signal the process holding writer locks for deletion", async () => {
+      await acquireProjectLock(TEST_PROJECT, "prune");
+      await acquireProjectLock(TEST_PROJECT, "index");
+      const read = vi.spyOn(fs, "readFileSync").mockReturnValue("2147483647\n");
+      const kill = vi.spyOn(process, "kill").mockReturnValue(true);
+      try {
+        expect(await terminateLockHolder(TEST_PROJECT, "index")).toEqual({ terminated: false, pid: null });
+        expect(kill).not.toHaveBeenCalledWith(2147483647, "SIGTERM");
+      } finally {
+        kill.mockRestore();
+        read.mockRestore();
+      }
+    });
+
     it("returns terminated: false when no lock holder exists", async () => {
       vi.mocked(lockfile.check).mockResolvedValueOnce(false);
       const result = await terminateLockHolder(TEST_PROJECT, "index");

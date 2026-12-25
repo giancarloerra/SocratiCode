@@ -51,7 +51,7 @@ Remove a project's entire index from the vector database.
 |-----------|------|----------|---------|-------------|
 | `projectPath` | string | **yes** | — | Absolute path to the project directory |
 
-**Returns:** Confirmation of removal.
+**Returns:** Confirmation of removal, or a refusal if the index cannot be removed safely.
 
 **Key behaviours:**
 - **Destructive** — cannot be undone
@@ -59,6 +59,7 @@ Remove a project's entire index from the vector database.
 - Cancels in-progress indexing and drains current batch
 - Waits for in-flight graph builds to finish before deletion
 - May refuse if indexing batch can't drain within 5 minutes (retry after)
+- Requires exclusive access to the local writer locks during removal. If another process still holds a lock, wait for it to finish and retry.
 
 ---
 

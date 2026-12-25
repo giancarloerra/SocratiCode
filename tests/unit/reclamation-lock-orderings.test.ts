@@ -59,10 +59,11 @@ vi.mock("../../src/services/qdrant.js", () => ({
   deleteFileChunks: (...args: unknown[]) => storeWrites(...args),
   saveProjectMetadata: (...args: unknown[]) => storeWrites(...args),
   deleteCollection: (...args: unknown[]) => storeWrites(...args),
+  deleteProjectMetadata: (...args: unknown[]) => storeWrites(...args),
 }));
 
 import { projectIdFromPath } from "../../src/config.js";
-import { indexProject, updateProjectIndex } from "../../src/services/indexer.js";
+import { indexProject, removeProjectIndex, updateProjectIndex } from "../../src/services/indexer.js";
 import { acquireIdentityLock, holdsIdentityLock, releaseAllLocks, releaseIdentityLock } from "../../src/services/lock.js";
 import {
   acquireReclamationBarrier,
@@ -102,6 +103,40 @@ afterEach(async () => {
   for (const operation of ["prune", "index", "watch", "graph", "context"]) {
     fs.rmSync(path.join(LOCK_DIR, `${identity}-${operation}`), { force: true });
   }
+});
+
+describe("direct index removal", () => {
+  it("leaves the collection and checkpoint alone when the writer has not stopped", async () => {
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+    await expect(removeProjectIndex(project)).rejects.toThrow(/writer lock/);
+    expect(storeWrites).not.toHaveBeenCalled();
+    expect(lockFilesHeld()).toEqual(["index"]);
+  });
+
+  it("keeps new writers out during deletion and releases the locks on failure", async () => {
+    storeWrites.mockImplementationOnce(async () => {
+      expect(isReclamationBarrierHeld(identity)).toBe(true);
+      expect(await acquireIdentityLock(identity, "index", undefined, identity, false)).toBe(false);
+      throw new Error("delete failed");
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toThrow("delete failed");
+    expect(isReclamationBarrierHeld(identity)).toBe(false);
+    expect(lockFilesHeld()).toEqual([]);
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+  });
+
+  it("stops before deleting the checkpoint if the lock is lost during collection removal", async () => {
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementationOnce(() => options?.onCompromised?.(new Error("lost lock")));
+      return async () => {};
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toThrow(/lock.*lost/);
+    expect(storeWrites).toHaveBeenCalledOnce();
+    expect(isReclamationBarrierHeld(identity)).toBe(false);
+    expect(lockFilesHeld()).toEqual([]);
+  });
 });
 
 describe("reclamation holds the writer's lock before the writer asks", () => {

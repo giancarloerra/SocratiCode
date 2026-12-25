@@ -71,7 +71,7 @@ import {
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
 } from "./qdrant.js";
-import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
+import { acquireReclamationBarrier, assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamation-barrier.js";
 
 export const FILE_SCAN_BATCH = 50; // Number of files to scan/chunk in parallel (I/O only, no network)
 
@@ -2520,13 +2520,30 @@ export async function removeProjectIndex(projectPath: string): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
   const projectId = projectIdFromPath(resolvedPath);
   const collection = collectionName(projectId);
-  await deleteCollection(collection);
-  await deleteProjectMetadata(collection);
-  // Also remove the code graph
-  await removeGraph(resolvedPath);
-  // Also remove context artifacts (if any)
-  await removeAllArtifacts(resolvedPath);
-  invalidateProjectHashesForIdentity(projectId);
+  // A writer can outlive the stop timeout or start between the last check and deletion.
+  const barrier = await acquireReclamationBarrier(projectId);
+  if (!barrier) {
+    throw new ReclamationBarrierError(projectId, "cannot remove index without all local writer locks. Wait for local operations to finish and retry.");
+  }
+  const checkLock = () => {
+    if (barrier.isCompromised()) {
+      throw new ReclamationBarrierError(projectId, "removal lock lost. Removal may be incomplete. Retry when local operations have stopped.");
+    }
+  };
+  try {
+    checkLock();
+    await deleteCollection(collection);
+    checkLock();
+    await deleteProjectMetadata(collection);
+    checkLock();
+    await removeGraph(resolvedPath);
+    checkLock();
+    await removeAllArtifacts(resolvedPath);
+    checkLock();
+    invalidateProjectHashesForIdentity(projectId);
+  } finally {
+    await barrier.release();
+  }
 }
 
 /** Forget the loaded file hashes of an identity whose collection is gone. */
