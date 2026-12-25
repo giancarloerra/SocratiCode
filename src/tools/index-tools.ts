@@ -537,6 +537,9 @@ export async function handleIndexTool(
             "All checkpointed progress is preserved — re-run codebase_index to resume.",
           ].join("\n");
         }
+        if (await isProjectLocked(resolved, "index")) {
+          return `Cannot safely stop indexing for ${resolved}: the index lock is still held. Wait for local operations to finish and retry codebase_stop.`;
+        }
       }
 
       return `No indexing operation is currently running for: ${resolved}`;

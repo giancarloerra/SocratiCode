@@ -112,6 +112,27 @@ afterEach(async () => {
 });
 
 describe("direct index removal", () => {
+  it("drains an active removal on shutdown and refuses new deletions", async () => {
+    // Shutdown is permanent for that server, so use a fresh module instance.
+    vi.resetModules();
+    const indexer = await import("../../src/services/indexer.js");
+    let finish!: () => void;
+    const blocked = new Promise<void>((resolve) => { finish = resolve; });
+    storeWrites.mockReturnValueOnce(blocked);
+    const removal = indexer.removeProjectIndex(project);
+    await vi.waitFor(() => expect(storeWrites).toHaveBeenCalledOnce());
+    const drained = vi.fn();
+    const shutdown = indexer.drainProjectRemovals().then(drained);
+    try {
+      await expect(indexer.removeProjectIndex(project)).rejects.toThrow("shutting down");
+      expect(drained).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await Promise.all([removal, shutdown]);
+    }
+    expect(drained).toHaveBeenCalledOnce();
+  });
+
   it("releases the acquired lock if it cannot clear the previous PID", async () => {
     const file = path.join(LOCK_DIR, `${identity}-index`);
     expect(await acquireIdentityLock(identity, "index")).toBe(true);

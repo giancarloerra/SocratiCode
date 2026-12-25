@@ -2515,8 +2515,29 @@ export async function updateProjectIndex(
   }
 }
 
-/** Remove an entire project index */
+const activeRemovals = new Set<Promise<void>>();
+let removalsStopped = false;
+
+/** Shutdown must not release the barrier while a delete is still in flight. */
+export async function drainProjectRemovals(): Promise<void> {
+  removalsStopped = true;
+  // The original callers receive any errors. Shutdown needs to wait for every finally block.
+  await Promise.allSettled(activeRemovals);
+}
+
+/** Remove an entire project index. */
 export async function removeProjectIndex(projectPath: string): Promise<void> {
+  if (removalsStopped) throw new Error("Cannot remove an index while the server is shutting down.");
+  const removal = removeUnderBarrier(projectPath);
+  activeRemovals.add(removal);
+  try {
+    await removal;
+  } finally {
+    activeRemovals.delete(removal);
+  }
+}
+
+async function removeUnderBarrier(projectPath: string): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
   const projectId = projectIdFromPath(resolvedPath);
   const collection = collectionName(projectId);

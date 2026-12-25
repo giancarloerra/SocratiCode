@@ -106,7 +106,7 @@ Gracefully stop an in-progress indexing operation.
 - Current batch finishes and checkpoints — all progress preserved
 - Re-run `codebase_index` to resume from where it left off
 - Handles both same-process and cross-process (orphan) indexing
-- Sends SIGTERM to orphan processes holding the lock
+- Sends SIGTERM to an identified orphan indexer. If removal holds the lock or the owner cannot safely be identified, wait and retry `codebase_stop`.
 - Non-destructive — progress is never lost
 - In `git` mode, cancellation leaves an automatic refresh pending for retry; it does not disable the configured Git refresh policy
 

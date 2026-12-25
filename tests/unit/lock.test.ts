@@ -51,6 +51,7 @@ import {
   releaseProjectLock,
   terminateLockHolder,
 } from "../../src/services/lock.js";
+import { logger } from "../../src/services/logger.js";
 
 describe("lock", () => {
   const TEST_PROJECT = "/tmp/socraticode-test-lock-project";
@@ -111,6 +112,22 @@ describe("lock", () => {
 
       const result = await acquireProjectLock(TEST_PROJECT, "index");
       expect(result).toBe(false);
+    });
+
+    it("reports both failures if the PID write and the following release fail", async () => {
+      await acquireProjectLock(TEST_PROJECT, "index");
+      await releaseProjectLock(TEST_PROJECT, "index");
+      const release = vi.fn(async () => { throw new Error("release failed"); });
+      vi.mocked(lockfile.lock).mockResolvedValueOnce(release);
+      vi.spyOn(fs, "writeFileSync").mockImplementationOnce(() => { throw new Error("PID write failed"); });
+      try {
+        expect(await acquireProjectLock(TEST_PROJECT, "index")).toBe(false);
+        expect(release).toHaveBeenCalledOnce();
+        expect(logger.warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ error: expect.stringContaining("PID write failed") }));
+        expect(logger.warn).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ error: expect.stringContaining("release failed") }));
+      } finally {
+        vi.mocked(fs.writeFileSync).mockRestore();
+      }
     });
 
     it("creates lock directory if it does not exist", async () => {

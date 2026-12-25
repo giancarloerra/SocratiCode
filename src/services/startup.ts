@@ -16,7 +16,7 @@ import { stopAutomaticCleanup } from "./auto-cleanup.js";
 import { isGraphBuildInProgress } from "./code-graph.js";
 import { isDockerAvailable, isQdrantRunning } from "./docker.js";
 import { resumeGitRefresh, stopAllGitRefreshes } from "./git-refresh.js";
-import { getIndexingInProgressProjects, getPersistedIndexingStatus, indexProject, requestCancellation, updateProjectIndex } from "./indexer.js";
+import { drainProjectRemovals, getIndexingInProgressProjects, getPersistedIndexingStatus, indexProject, requestCancellation, updateProjectIndex } from "./indexer.js";
 import { getLockHolderPid, releaseAllLocks } from "./lock.js";
 import { logger } from "./logger.js";
 import { getProjectMetadata, listCodebaseCollections } from "./qdrant.js";
@@ -390,6 +390,7 @@ export async function gracefulShutdown(signal: string, closeServer?: () => Promi
 
   await awaitActiveIndexing();
   await stopAllWatchers();
+  await drainProjectRemovals();
   await releaseAllLocks();
 
   logger.info("Graceful shutdown complete");

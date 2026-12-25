@@ -141,7 +141,15 @@ export async function acquireIdentityLock(
     try {
       fs.writeFileSync(filePath, publishPid ? `${process.pid}\n` : "", "utf-8");
     } catch (err) {
-      await release();
+      try {
+        await release();
+      } catch (releaseError) {
+        logger.warn("Failed to release project lock after PID write failure", {
+          projectPath,
+          operation,
+          error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+        });
+      }
       throw err;
     }
 
