@@ -66,11 +66,15 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
   heldBarriers.add(projectId);
 
   let compromised = false;
-  const acquired: string[] = [];
+  const acquired = new Set<string>();
   const undo = async () => {
-    heldBarriers.delete(projectId);
-    for (const operation of [...acquired].reverse()) {
-      await releaseIdentityLock(projectId, operation);
+    try {
+      for (const operation of [...operations].reverse()) {
+        // Ownership can change while an earlier release is in flight.
+        if (acquired.delete(operation)) await releaseIdentityLock(projectId, operation);
+      }
+    } finally {
+      heldBarriers.delete(projectId);
     }
   };
 
@@ -83,6 +87,7 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
         operation,
         (err) => {
           compromised = true;
+          acquired.delete(operation);
           logger.warn("Reclamation barrier lock compromised", { projectId, operation, error: err.message });
         },
         projectId,
@@ -101,7 +106,7 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
       await undo();
       return null;
     }
-    acquired.push(operation);
+    acquired.add(operation);
   }
 
   return {

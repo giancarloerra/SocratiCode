@@ -112,6 +112,28 @@ afterEach(async () => {
 });
 
 describe("direct index removal", () => {
+  it("keeps the gate closed through cleanup without releasing a successor's index lock", async () => {
+    const lose: Array<() => void> = [];
+    for (const operation of ["prune", "index"]) {
+      vi.mocked(lockfile.lock).mockImplementationOnce(async (file, options) => {
+        expect(file.endsWith(`-${operation}`)).toBe(true);
+        lose.push(() => options?.onCompromised?.(new Error("lost lock")));
+        return async () => {};
+      });
+    }
+    const barrier = await acquireReclamationBarrier(identity);
+    if (!barrier) throw new Error("Expected to acquire the barrier");
+    for (const compromise of lose) compromise();
+    // A writer that passed its preflight before acquisition can now take the lost lock.
+    expect(await acquireIdentityLock(identity, "index", undefined, identity, false)).toBe(true);
+    const releasing = barrier.release();
+    const blocked = isReclamationBarrierHeld(identity);
+    await releasing;
+    expect(blocked).toBe(true);
+    expect(isReclamationBarrierHeld(identity)).toBe(false);
+    expect(lockFilesHeld()).toEqual(["index"]);
+  });
+
   it("drains an active removal on shutdown and refuses new deletions", async () => {
     // Shutdown is permanent for that server, so use a fresh module instance.
     vi.resetModules();
