@@ -2544,7 +2544,10 @@ async function removeUnderBarrier(projectPath: string): Promise<void> {
   // A writer can outlive the stop timeout or start between the last check and deletion.
   const barrier = await acquireReclamationBarrier(projectId);
   if (!barrier) {
-    throw new ReclamationBarrierError(projectId, "cannot remove index without all local writer locks. Retry after local operations finish. Refresh may have stopped. If keeping the index, run codebase_update and check codebase_status.");
+    throw new ReclamationBarrierError(projectId, [
+      "cannot remove index without all local writer locks. Wait for local operations to finish and confirm the current target before requesting removal again.",
+      "Refresh may have stopped. If keeping the index, run codebase_update and check its result and codebase_status.",
+    ].join(" "));
   }
   try {
     barrier.assertHeld();

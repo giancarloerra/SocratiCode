@@ -256,11 +256,18 @@ describe("direct index removal", () => {
 
   it("stops before deleting the checkpoint if the lock is lost during collection removal", async () => {
     vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
-      storeWrites.mockImplementationOnce(() => options?.onCompromised?.(new Error("lost lock")));
+      storeWrites.mockImplementationOnce(() => {
+        vi.stubEnv("SOCRATICODE_PROJECT_ID", "another-project");
+        options?.onCompromised?.(new Error("lost lock"));
+      });
       return async () => {};
     });
 
-    await expect(removeProjectIndex(project)).rejects.toThrow(/lock.*lost/);
+    const removal = removeProjectIndex(project);
+    await expect(removal).rejects.toThrow(/lock.*lost/);
+    await expect(removal).rejects.toThrow(identity);
+    await expect(removal).rejects.toThrow(/do not retry automatically/i);
+    await expect(removal).rejects.toThrow(/confirm.*rebuilt/i);
     expect(storeWrites).toHaveBeenCalledOnce();
     expect(isReclamationBarrierHeld(identity)).toBe(false);
     expect(lockFilesHeld()).toEqual([]);

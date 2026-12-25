@@ -113,7 +113,11 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
     projectId,
     assertHeld() {
       if (compromised) {
-        throw new ReclamationBarrierError(projectId, "removal lock lost. Removal may be incomplete. Retry when local operations have stopped.");
+        throw new ReclamationBarrierError(projectId, [
+          "removal lock lost. Removal may be incomplete. Do not retry automatically.",
+          "Run codebase_prune without apply to inspect what remains for this project ID.",
+          "Verify the current checkout and get fresh confirmation before any further deletion. The branch may have changed or the index may have been rebuilt.",
+        ].join(" "));
       }
     },
     isCompromised: () => compromised,
