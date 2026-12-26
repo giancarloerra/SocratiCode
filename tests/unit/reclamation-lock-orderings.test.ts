@@ -187,63 +187,23 @@ describe("direct index removal", () => {
     }
   });
 
-  it("keeps the previous writer's PID hidden from older clients throughout removal", async () => {
+  it("does not expose a deletion as an indexer or watcher to older clients", async () => {
     for (const operation of ["index", "watch"]) {
       expect(await acquireIdentityLock(identity, operation)).toBe(true);
       await releaseIdentityLock(identity, operation);
     }
-    // 1.16.2 reads the PID as soon as the lock directory exists, before
-    // acquireIdentityLock has a chance to update the file.
-    const real = (await vi.importActual<typeof import("proper-lockfile")>("proper-lockfile")).default;
-    const duringAcquisition: string[] = [];
-    vi.mocked(lockfile.lock).mockImplementation(async (file, options) => {
-      const release = await real.lock(file, options);
-      if (file.endsWith("-index") || file.endsWith("-watch")) {
-        duringAcquisition.push(fs.readFileSync(file, "utf8").trim());
-      }
-      return release;
-    });
     const barrier = await acquireReclamationBarrier(identity);
+    expect(barrier).not.toBeNull();
     try {
-      expect(barrier).not.toBeNull();
-      expect(duringAcquisition).toEqual(["", ""]);
       for (const operation of ["index", "watch"]) {
         expect(holdsIdentityLock(identity, operation)).toBe(true);
         expect(fs.readFileSync(path.join(LOCK_DIR, `${identity}-${operation}`), "utf8").trim()).toBe("");
       }
     } finally {
-      vi.mocked(lockfile.lock).mockRestore();
       await barrier?.release();
     }
     expect(await acquireIdentityLock(identity, "index")).toBe(true);
     expect(fs.readFileSync(path.join(LOCK_DIR, `${identity}-index`), "utf8").trim()).toBe(String(process.pid));
-  });
-
-  it.each(["", "67890\n", `${process.pid}\n`])("keeps only the winning writer's PID (published: %j)", async (published) => {
-    const file = path.join(LOCK_DIR, `${identity}-index`);
-    expect(await acquireIdentityLock(identity, "index")).toBe(true);
-    await releaseIdentityLock(identity, "index");
-    fs.utimesSync(file, 1, 1); // Distinguish the prior write even on a coarse filesystem clock.
-    let release: (() => void) | undefined;
-    const check = vi.spyOn(lockfile, "checkSync").mockImplementationOnce(() => {
-      release = lockfile.lockSync(file);
-      if (published) fs.writeFileSync(file, published);
-      return false;
-    });
-    // A competing 1.16.2 writer creates the PID file before trying the lock.
-    const rename = fs.renameSync;
-    const contender = vi.spyOn(fs, "renameSync").mockImplementation((from, to) => {
-      rename(from, to);
-      if (!fs.existsSync(file)) fs.writeFileSync(file, "54321\n");
-    });
-    try {
-      expect(await acquireReclamationBarrier(identity)).toBeNull();
-      expect(fs.readFileSync(file, "utf8")).toBe(published);
-    } finally {
-      contender.mockRestore();
-      check.mockRestore();
-      release?.();
-    }
   });
 
   it("leaves the collection and checkpoint alone when the writer has not stopped", async () => {

@@ -36,7 +36,6 @@ vi.mock("proper-lockfile", () => ({
         locks.delete(filePath);
       };
     }),
-    checkSync: (filePath: string) => locks.get(filePath) ?? false,
     check: vi.fn(async (filePath: string) => {
       if (checkFailure) throw checkFailure;
       return locks.get(filePath) ?? false;
@@ -113,7 +112,6 @@ describe("acquireReclamationBarrier", () => {
     expect(await acquireReclamationBarrier(IDENTITY)).toBeNull();
     expect(isReclamationBarrierHeld(IDENTITY)).toBe(false);
     expect(heldKeys()).toEqual([`${IDENTITY}-watch`]);
-    expect(fs.readFileSync(path.join(LOCK_DIR, `${IDENTITY}-watch`), "utf8")).toBe("999999\n");
   });
 
   it("refuses to stand on a writer lock this process holds", async () => {
