@@ -89,15 +89,16 @@ export async function acquireIdentityLock(
   onCompromised?: (err: Error) => void | Promise<void>,
   projectPath: string = projectId,
   reentrant = true,
+  publishPid = true,
 ): Promise<boolean> {
   ensureLockDir();
 
   const key = identityLockKey(projectId, operation);
   const filePath = lockFilePath(key);
 
-  // Ensure the file to lock exists (proper-lockfile requires it)
+  // The lock file must exist before acquisition. Only the holder may publish a PID.
   if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, `${process.pid}\n`, "utf-8");
+    fs.writeFileSync(filePath, "", { flag: "a" });
   }
 
   // A lock this process holds belongs to whoever took it; a non-reentrant caller must not adopt it.
@@ -137,11 +138,22 @@ export async function acquireIdentityLock(
       },
     });
 
-    // Always stamp our PID into the lock file after acquiring it — even if the file
-    // already existed with a stale PID from a prior run. getLockHolderPid reads this
-    // to identify which process currently owns the lock across process boundaries.
-    fs.writeFileSync(filePath, `${process.pid}\n`, "utf-8");
+    try {
+      fs.writeFileSync(filePath, publishPid ? `${process.pid}\n` : "", "utf-8");
+    } catch (err) {
+      try {
+        await release();
+      } catch (releaseError) {
+        logger.warn("Failed to release project lock after PID write failure", {
+          projectPath,
+          operation,
+          error: releaseError instanceof Error ? releaseError.message : String(releaseError),
+        });
+      }
+      throw err;
+    }
 
+    // Only publish at acquisition. A stale holder releasing late must not clear a successor's PID.
     heldLocks.set(key, release);
     logger.debug("Acquired project lock", { projectPath, operation, key });
     return true;
@@ -262,7 +274,8 @@ export async function isProjectIdentityLocked(projectId: string, operation: stri
 export async function getLockHolderPid(projectPath: string, operation: string): Promise<number | null> {
   ensureLockDir();
 
-  const key = lockKey(projectPath, operation);
+  const projectId = projectIdFromPath(path.resolve(projectPath));
+  const key = identityLockKey(projectId, operation);
   const filePath = lockFilePath(key);
 
   if (!fs.existsSync(filePath)) return null;
@@ -271,6 +284,8 @@ export async function getLockHolderPid(projectPath: string, operation: string): 
   try {
     const locked = await lockfile.check(filePath, { stale: STALE_MS, realpath: false });
     if (!locked) return null;
+    // A deletion can hold these locks before it has cleared a previous writer's PID.
+    if ((operation === "index" || operation === "watch") && await isProjectIdentityLocked(projectId, "prune")) return null;
   } catch {
     return null;
   }

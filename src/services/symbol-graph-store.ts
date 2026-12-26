@@ -33,34 +33,10 @@ import type {
   SymbolGraphMeta,
   SymbolRef,
 } from "../types.js";
+import { retryOnClosedSocket } from "./closed-socket-retry.js";
 import { logger } from "./logger.js";
 import { getClient, isAlreadyExistsError } from "./qdrant.js";
-
-/** True when the error's cause chain holds a closed-socket error from undici or Node. */
-function isClosedSocketError(err: unknown): boolean {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && current; depth++) {
-    const code = (current as { code?: unknown }).code;
-    if (code === "UND_ERR_SOCKET" || code === "EPIPE" || code === "ECONNRESET") return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
-
-/**
- * Run a Qdrant request, and run it once more if it failed on a connection the
- * server had already closed. Every other failure, and a second failure,
- * propagate unchanged.
- */
-async function retryOnClosedSocket<T>(operation: string, request: () => Promise<T>): Promise<T> {
-  try {
-    return await request();
-  } catch (err) {
-    if (!isClosedSocketError(err)) throw err;
-    logger.warn("Symbol-graph Qdrant request hit a connection the server had closed; retrying once", { operation });
-    return request();
-  }
-}
+import type { ReclamationBarrier } from "./reclamation-barrier.js";
 
 type SymbolStoreClient = Pick<
   QdrantClient,
@@ -75,12 +51,15 @@ type SymbolStoreClient = Pick<
  * same end state; a repeated `createCollection` answers "already exists", and
  * its caller must accept that reply.
  */
-function storeClient(): SymbolStoreClient {
+function storeClient(barrier?: ReclamationBarrier): SymbolStoreClient {
   const qdrant = getClient();
   return {
     getCollections: (...args) => retryOnClosedSocket("getCollections", () => qdrant.getCollections(...args)),
     createCollection: (...args) => retryOnClosedSocket("createCollection", () => qdrant.createCollection(...args)),
-    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => qdrant.deleteCollection(...args)),
+    deleteCollection: (...args) => retryOnClosedSocket("deleteCollection", () => {
+      barrier?.assertHeld();
+      return qdrant.deleteCollection(...args);
+    }),
     upsert: (...args) => retryOnClosedSocket("upsert", () => qdrant.upsert(...args)),
     retrieve: (...args) => retryOnClosedSocket("retrieve", () => qdrant.retrieve(...args)),
     delete: (...args) => retryOnClosedSocket("delete", () => qdrant.delete(...args)),
@@ -1344,8 +1323,8 @@ export async function cleanStaleGenerations(
 // ── Bulk delete ──────────────────────────────────────────────────────────
 
 /** Delete all symbol-graph data for a project (best-effort). */
-export async function deleteSymbolGraphData(projectId: string): Promise<void> {
-  const qdrant = storeClient();
+export async function deleteSymbolGraphData(projectId: string, barrier?: ReclamationBarrier): Promise<void> {
+  const qdrant = storeClient(barrier);
   const names = [
     symgraphMetaCollectionName(projectId),
     symgraphFileCollectionName(projectId),
@@ -1358,6 +1337,7 @@ export async function deleteSymbolGraphData(projectId: string): Promise<void> {
         await qdrant.deleteCollection(name);
         collectionsReady.delete(name);
       } catch (err) {
+        if (barrier?.isCompromised()) throw err;
         logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
           name,
           error: err instanceof Error ? err.message : String(err),

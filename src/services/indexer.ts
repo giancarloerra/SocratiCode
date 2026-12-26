@@ -71,7 +71,7 @@ import {
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
 } from "./qdrant.js";
-import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
+import { acquireReclamationBarrier, assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamation-barrier.js";
 
 export const FILE_SCAN_BATCH = 50; // Number of files to scan/chunk in parallel (I/O only, no network)
 
@@ -2515,18 +2515,54 @@ export async function updateProjectIndex(
   }
 }
 
-/** Remove an entire project index */
+const activeRemovals = new Set<Promise<void>>();
+let removalsStopped = false;
+
+/** Shutdown must not release the barrier while a delete is still in flight. */
+export async function drainProjectRemovals(): Promise<void> {
+  removalsStopped = true;
+  // The original callers receive any errors. Shutdown needs to wait for every finally block.
+  await Promise.allSettled(activeRemovals);
+}
+
+/** Remove an entire project index. */
 export async function removeProjectIndex(projectPath: string): Promise<void> {
+  if (removalsStopped) throw new Error("Cannot remove an index while the server is shutting down.");
+  const removal = removeUnderBarrier(projectPath);
+  activeRemovals.add(removal);
+  try {
+    await removal;
+  } finally {
+    activeRemovals.delete(removal);
+  }
+}
+
+async function removeUnderBarrier(projectPath: string): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
   const projectId = projectIdFromPath(resolvedPath);
   const collection = collectionName(projectId);
-  await deleteCollection(collection);
-  await deleteProjectMetadata(collection);
-  // Also remove the code graph
-  await removeGraph(resolvedPath);
-  // Also remove context artifacts (if any)
-  await removeAllArtifacts(resolvedPath);
-  invalidateProjectHashesForIdentity(projectId);
+  // A writer can outlive the stop timeout or start between the last check and deletion.
+  const barrier = await acquireReclamationBarrier(projectId);
+  if (!barrier) {
+    throw new ReclamationBarrierError(projectId, [
+      "cannot remove index without all local writer locks. Wait for local operations to finish and confirm the current target before requesting removal again.",
+      "Refresh may have stopped. If keeping the index, run codebase_update and check its result and codebase_status.",
+    ].join(" "));
+  }
+  try {
+    barrier.assertHeld();
+    await deleteCollection(collection);
+    barrier.assertHeld();
+    await deleteProjectMetadata(collection, barrier);
+    barrier.assertHeld();
+    await removeGraph(resolvedPath, barrier);
+    barrier.assertHeld();
+    await removeAllArtifacts(resolvedPath, barrier);
+    barrier.assertHeld();
+    invalidateProjectHashesForIdentity(projectId);
+  } finally {
+    await barrier.release();
+  }
 }
 
 /** Forget the loaded file hashes of an identity whose collection is gone. */

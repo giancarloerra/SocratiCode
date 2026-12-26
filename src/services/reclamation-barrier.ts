@@ -50,6 +50,8 @@ export async function withWriterLock<T>(projectId: string, operation: WriterOper
 }
 
 export interface ReclamationBarrier {
+  readonly projectId: string;
+  assertHeld(): void;
   /** True once proper-lockfile reported any barrier lock lost; the delete must not proceed. */
   isCompromised(): boolean;
   release(): Promise<void>;
@@ -64,11 +66,15 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
   heldBarriers.add(projectId);
 
   let compromised = false;
-  const acquired: string[] = [];
+  const acquired = new Set<string>();
   const undo = async () => {
-    heldBarriers.delete(projectId);
-    for (const operation of [...acquired].reverse()) {
-      await releaseIdentityLock(projectId, operation);
+    try {
+      for (const operation of [...operations].reverse()) {
+        // Ownership can change while an earlier release is in flight.
+        if (acquired.delete(operation)) await releaseIdentityLock(projectId, operation);
+      }
+    } finally {
+      heldBarriers.delete(projectId);
     }
   };
 
@@ -81,10 +87,13 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
         operation,
         (err) => {
           compromised = true;
+          acquired.delete(operation);
           logger.warn("Reclamation barrier lock compromised", { projectId, operation, error: err.message });
         },
         projectId,
         false,
+        // Older clients signal the PID in an index or watch lock without checking for reclamation.
+        operation !== "index" && operation !== "watch",
       );
     } catch (err) {
       logger.warn("Reclamation barrier lock acquisition threw", {
@@ -97,10 +106,20 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
       await undo();
       return null;
     }
-    acquired.push(operation);
+    acquired.add(operation);
   }
 
   return {
+    projectId,
+    assertHeld() {
+      if (compromised) {
+        throw new ReclamationBarrierError(projectId, [
+          "removal lock lost. Removal may be incomplete. Do not retry automatically.",
+          "Run codebase_prune without apply to inspect what remains for this project ID.",
+          "Verify the current checkout and get fresh confirmation before any further deletion. The branch may have changed or the index may have been rebuilt.",
+        ].join(" "));
+      }
+    },
     isCompromised: () => compromised,
     release: undo,
   };

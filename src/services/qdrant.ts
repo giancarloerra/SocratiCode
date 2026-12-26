@@ -7,6 +7,7 @@ import { QdrantClient } from "@qdrant/js-client-rest";
 import { PENDING_CHUNK_REPAIR, QDRANT_API_KEY, QDRANT_COLLECTION_PREFIX, QDRANT_HOST, QDRANT_PORT, QDRANT_URL, resolveQdrantPort, SOCRATICODE_VERSION, STORED_ONLY_CHUNK_REPAIR } from "../constants.js";
 import type { ArtifactIndexState, CodeGraph, FileChunk, SearchResult } from "../types.js";
 import { toWellFormedText, truncateToCharCap } from "./chunk-split.js";
+import { retryOnClosedSocket } from "./closed-socket-retry.js";
 import { getEmbeddingConfig } from "./embedding-config.js";
 import { generateEmbeddings, generateQueryEmbedding, prepareDocumentText } from "./embeddings.js";
 import type { GraphInputRecord } from "./graph-inputs.js";
@@ -22,6 +23,7 @@ import {
 import { automaticCleanupEnabled, captureLocalIndexOwnership, parseLocalIndexOwnership } from "./local-index-ownership.js";
 import { logger } from "./logger.js";
 import { ensureQdrantClientCompatibility } from "./qdrant-client-compat.js";
+import type { ReclamationBarrier } from "./reclamation-barrier.js";
 
 const MAX_RETRIES = 3;
 const BASE_DELAY_MS = 500;
@@ -1653,13 +1655,14 @@ function metadataPointId(collName: string): string {
  * A missing metadata collection or point is normal before the first metadata write.
  */
 async function loadMetadataPayloadReadOnly(
+  operation: string,
   collName: string,
 ): Promise<Record<string, unknown> | null> {
   try {
-    const points = await getClient().retrieve(METADATA_COLLECTION, {
+    const points = await retryOnClosedSocket(operation, () => getClient().retrieve(METADATA_COLLECTION, {
       ids: [metadataPointId(collName)],
       with_payload: true,
-    });
+    }));
     if (points.length === 0) return null;
     return (points[0].payload as Record<string, unknown> | null | undefined) ?? null;
   } catch (err) {
@@ -1668,10 +1671,32 @@ async function loadMetadataPayloadReadOnly(
   }
 }
 
+/** Write one metadata point in a single attempt. Throws an error naming `operation` and the underlying cause. */
+async function upsertMetadataPoint(
+  operation: string,
+  collName: string,
+  request: Parameters<QdrantClient["upsert"]>[1],
+): Promise<void> {
+  try {
+    await getClient().upsert(METADATA_COLLECTION, request);
+  } catch (err) {
+    throw wrapQdrantError(operation, { collName }, err);
+  }
+}
+
+/** The ownership fields `operation` stores with its metadata point. Throws an error naming `operation` and the underlying cause. */
+async function localOwnershipPayload(operation: string, collName: string, projectPath: string): Promise<Record<string, unknown>> {
+  try {
+    return await resolveLocalOwnership(operation, collName, projectPath);
+  } catch (err) {
+    throw wrapQdrantError(operation, { collName }, err);
+  }
+}
+
 /** Add proof only for genuinely new local resources; never retrofit legacy or orphaned resources. */
-async function localOwnershipPayload(collName: string, projectPath: string): Promise<Record<string, unknown>> {
+async function resolveLocalOwnership(operation: string, collName: string, projectPath: string): Promise<Record<string, unknown>> {
   if (!automaticCleanupEnabled()) return {};
-  const previous = await loadMetadataPayloadReadOnly(collName);
+  const previous = await loadMetadataPayloadReadOnly(operation, collName);
   if (previous && previous.localIndexOwnership === undefined) return {};
   const priorOwnership = parseLocalIndexOwnership(previous?.localIndexOwnership);
   if (previous && !priorOwnership) return { localIndexOwnership: previous.localIndexOwnership };
@@ -1680,7 +1705,7 @@ async function localOwnershipPayload(collName: string, projectPath: string): Pro
   let association = priorOwnership;
   if (!previous) {
     for (const resourceFamily of RESOURCE_FAMILIES) {
-      const payload = await loadMetadataPayloadReadOnly(`${QDRANT_COLLECTION_PREFIX}${resourceFamily}${family.identity}`);
+      const payload = await loadMetadataPayloadReadOnly(operation, `${QDRANT_COLLECTION_PREFIX}${resourceFamily}${family.identity}`);
       const recorded = parseLocalIndexOwnership(payload?.localIndexOwnership);
       if (recorded) { association = recorded; break; }
     }
@@ -1731,7 +1756,13 @@ function profileFromPayload(
   return parseEffectiveIndexProfile(parsed, kind);
 }
 
-/** Save project metadata and file hashes while the calling writer still owns its lock. */
+/**
+ * Save project metadata and file hashes while `ownsLock` returns true. Returns
+ * without writing if it returns false before the first attempt. A write that
+ * failed on a closed connection is repeated once if `ownsLock` still returns
+ * true and the project's collection exists; otherwise its error is thrown. An
+ * error looking up the collection is thrown in its place.
+ */
 export async function saveProjectMetadata(
   collName: string,
   projectPath: string,
@@ -1744,11 +1775,11 @@ export async function saveProjectMetadata(
   expectedLayouts?: ReadonlyMap<string, string>,
   previousLayouts?: ReadonlyMap<string, string>,
 ): Promise<void> {
-  if (ownsLock && !ownsLock()) return;
+  const mayWrite = () => !ownsLock || ownsLock();
+  if (!mayWrite()) return;
   await ensureMetadataCollection();
-  const qdrant = getClient();
   const id = metadataPointId(collName);
-  const ownership = await localOwnershipPayload(collName, projectPath);
+  const ownership = await localOwnershipPayload("saveProjectMetadata", collName, projectPath);
 
   const hashObj: Record<string, string> = Object.create(null);
   const layouts: Record<string, string> = Object.create(null);
@@ -1767,9 +1798,7 @@ export async function saveProjectMetadata(
     }
   }
 
-  // Ownership can change while the metadata and ownership records are read.
-  if (ownsLock && !ownsLock()) return;
-  await qdrant.upsert(METADATA_COLLECTION, {
+  const request = {
     wait: true,
     points: [
       {
@@ -1792,7 +1821,16 @@ export async function saveProjectMetadata(
         },
       },
     ],
-  });
+  };
+  // Ownership can change while the metadata and ownership records are read.
+  if (!mayWrite()) return;
+  await retryOnClosedSocket(
+    "saveProjectMetadata",
+    () => upsertMetadataPoint("saveProjectMetadata", collName, request),
+    async (writeError) => {
+      if (!mayWrite() || !(await getCollectionInfo(collName)) || !mayWrite()) throw writeError;
+    },
+  );
   locallyCreatedCollections.delete(collName);
 
   logger.info("Saved project metadata", { collName, projectPath, filesTotal, filesIndexed, indexingStatus });
@@ -1803,7 +1841,7 @@ export async function loadProjectEffectiveProfile(
   collName: string,
 ): Promise<EffectiveIndexProfile | null> {
   try {
-    return profileFromPayload(await loadMetadataPayloadReadOnly(collName), "code");
+    return profileFromPayload(await loadMetadataPayloadReadOnly("loadProjectEffectiveProfile", collName), "code");
   } catch (err) {
     throw wrapQdrantError("loadProjectEffectiveProfile", { collName }, err);
   }
@@ -1819,10 +1857,10 @@ export async function loadProjectHashes(collName: string, includePendingStoredOn
     const qdrant = getClient();
     const id = metadataPointId(collName);
 
-    const points = await qdrant.retrieve(METADATA_COLLECTION, {
+    const points = await retryOnClosedSocket("loadProjectHashes", () => qdrant.retrieve(METADATA_COLLECTION, {
       ids: [id],
       with_payload: true,
-    });
+    }));
 
     if (points.length === 0) return null;
 
@@ -1861,7 +1899,7 @@ function statusWithPendingRepairs(status: IndexingStatus, hashes: unknown, uncla
  * Returns null if metadata doesn't exist or on any error (logged as warning). */
 export async function getProjectMetadata(collName: string): Promise<ProjectMetadata | null> {
   try {
-    const payload = await loadMetadataPayloadReadOnly(collName);
+    const payload = await loadMetadataPayloadReadOnly("getProjectMetadata", collName);
     if (payload === null) return null;
     return {
       projectPath: payload?.projectPath as string,
@@ -1900,7 +1938,12 @@ export async function getProjectMetadata(collName: string): Promise<ProjectMetad
 export async function loadIndexingStatus(
   collName: string, layouts?: Map<string, string>, previousLayouts?: Map<string, string>,
 ): Promise<IndexingStatus | null> {
-  const payload = await loadMetadataPayloadReadOnly(collName);
+  let payload: Record<string, unknown> | null;
+  try {
+    payload = await loadMetadataPayloadReadOnly("loadIndexingStatus", collName);
+  } catch (err) {
+    throw wrapQdrantError("loadIndexingStatus", { collName }, err);
+  }
   if (payload === null) return null;
 
   if ((layouts || previousLayouts) && payload.chunkLayouts !== undefined) {
@@ -1930,14 +1973,16 @@ function readLayoutFingerprints(files: unknown, destination: Map<string, string>
 
 /** Delete project metadata.
  * Errors are logged but not propagated (best-effort deletion). */
-export async function deleteProjectMetadata(collName: string): Promise<void> {
+export async function deleteProjectMetadata(collName: string, barrier?: ReclamationBarrier): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(collName);
     logger.warn("Deleting project metadata", { collName });
+    barrier?.assertHeld();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
+    if (barrier?.isCompromised()) throw err;
     logger.warn("deleteProjectMetadata failed (ignored)", {
       collName,
       error: err instanceof Error ? err.message : String(err),
@@ -1955,9 +2000,8 @@ export async function saveGraphData(
   graphInputs: GraphInputRecord,
 ): Promise<void> {
   await ensureMetadataCollection();
-  const qdrant = getClient();
   const id = metadataPointId(graphCollName);
-  const ownership = await localOwnershipPayload(graphCollName, projectPath);
+  const ownership = await localOwnershipPayload("saveGraphData", graphCollName, projectPath);
 
   // Total import specifiers captured across all files, resolved or not. Stored
   // alongside edgeCount so status can report the share that resolved without
@@ -1966,7 +2010,7 @@ export async function saveGraphData(
   // persisted before this field existed simply omit it.
   const importCount = graph.nodes.reduce((sum, node) => sum + node.imports.length, 0);
 
-  await qdrant.upsert(METADATA_COLLECTION, {
+  await upsertMetadataPoint("saveGraphData", graphCollName, {
     points: [
       {
         id,
@@ -2012,7 +2056,7 @@ export async function saveGraphData(
  * Returns null if no graph exists or on any error (logged as warning). */
 export async function loadGraphData(graphCollName: string): Promise<CodeGraph | null> {
   try {
-    const payload = await loadMetadataPayloadReadOnly(graphCollName);
+    const payload = await loadMetadataPayloadReadOnly("loadGraphData", graphCollName);
     if (payload === null) return null;
     if (!payload?.graphData) return null;
 
@@ -2040,7 +2084,7 @@ export async function getGraphMetadata(graphCollName: string): Promise<{
   builtByVersion?: string;
 } | null> {
   try {
-    const payload = await loadMetadataPayloadReadOnly(graphCollName);
+    const payload = await loadMetadataPayloadReadOnly("getGraphMetadata", graphCollName);
     if (payload === null) return null;
     return {
       projectPath: payload?.projectPath as string,
@@ -2089,11 +2133,11 @@ export type GraphInputsLoad =
  */
 export async function loadGraphInputs(graphCollName: string): Promise<GraphInputsLoad> {
   try {
-    const points = await getClient().retrieve(METADATA_COLLECTION, {
+    const points = await retryOnClosedSocket("loadGraphInputs", () => getClient().retrieve(METADATA_COLLECTION, {
       ids: [metadataPointId(graphCollName)],
       with_payload: { include: ["graphInputs"] },
       with_vector: false,
-    });
+    }));
     if (points.length === 0) return { status: "absent" };
     const payload = points[0].payload as Record<string, unknown> | null | undefined;
     return { status: "stored", value: payload?.graphInputs };
@@ -2101,7 +2145,7 @@ export async function loadGraphInputs(graphCollName: string): Promise<GraphInput
     // A missing collection is a missing graph. Anything else is a failure to
     // find out, which is not the same answer and must not read like one.
     if (isNotFoundError(err)) return { status: "absent" };
-    const error = err instanceof Error ? err.message : String(err);
+    const error = describeQdrantError(err);
     logger.warn("loadGraphInputs failed", { graphCollName, error });
     return { status: "failed", error };
   }
@@ -2109,14 +2153,16 @@ export async function loadGraphInputs(graphCollName: string): Promise<GraphInput
 
 /** Delete graph data from metadata.
  * Errors are logged but not propagated (best-effort deletion). */
-export async function deleteGraphData(graphCollName: string): Promise<void> {
+export async function deleteGraphData(graphCollName: string, barrier?: ReclamationBarrier): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(graphCollName);
     logger.warn("Deleting graph data", { graphCollName });
+    barrier?.assertHeld();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
+    if (barrier?.isCompromised()) throw err;
     logger.warn("deleteGraphData failed (ignored)", {
       graphCollName,
       error: err instanceof Error ? err.message : String(err),
@@ -2134,11 +2180,10 @@ export async function saveContextMetadata(
   effectiveProfile: EffectiveIndexProfile,
 ): Promise<void> {
   await ensureMetadataCollection();
-  const qdrant = getClient();
   const id = metadataPointId(contextCollName);
-  const ownership = await localOwnershipPayload(contextCollName, projectPath);
+  const ownership = await localOwnershipPayload("saveContextMetadata", contextCollName, projectPath);
 
-  await qdrant.upsert(METADATA_COLLECTION, {
+  await upsertMetadataPoint("saveContextMetadata", contextCollName, {
     points: [
       {
         id,
@@ -2173,7 +2218,7 @@ export async function loadContextIndexMetadata(
   contextCollName: string,
 ): Promise<ContextIndexMetadata | null> {
   try {
-    const payload = await loadMetadataPayloadReadOnly(contextCollName);
+    const payload = await loadMetadataPayloadReadOnly("loadContextIndexMetadata", contextCollName);
     if (payload === null) return null;
     const artifacts = payload?.artifacts
       ? JSON.parse(payload.artifacts as string) as ArtifactIndexState[]
@@ -2217,7 +2262,7 @@ export async function getContextMetadata(contextCollName: string): Promise<{
   effectiveProfile: EffectiveIndexProfile | null;
 } | null> {
   try {
-    const payload = await loadMetadataPayloadReadOnly(contextCollName);
+    const payload = await loadMetadataPayloadReadOnly("getContextMetadata", contextCollName);
     if (payload === null) return null;
     return {
       projectPath: payload?.projectPath as string,
@@ -2239,14 +2284,16 @@ export async function getContextMetadata(contextCollName: string): Promise<{
 
 /** Delete context artifact metadata.
  * Errors are logged but not propagated (best-effort deletion). */
-export async function deleteContextMetadata(contextCollName: string): Promise<void> {
+export async function deleteContextMetadata(contextCollName: string, barrier?: ReclamationBarrier): Promise<void> {
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(contextCollName);
     logger.warn("Deleting context metadata", { contextCollName });
+    barrier?.assertHeld();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
+    if (barrier?.isCompromised()) throw err;
     logger.warn("deleteContextMetadata failed (ignored)", {
       contextCollName,
       error: err instanceof Error ? err.message : String(err),
