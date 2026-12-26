@@ -53,6 +53,36 @@ function lockFilePath(key: string): string {
   return path.join(LOCK_DIR, key);
 }
 
+// Prune excludes new writers, but one past its preflight can still win.
+// Keep the PID path present throughout: older versions write their own PID
+// on a missing path even when they subsequently lose the lock.
+function retireWriterPid(filePath: string): boolean {
+  const initial = fs.lstatSync(filePath, { bigint: true });
+  if (!initial.isFile()) return false;
+  if (initial.size === 0n) return true;
+  const oldPid = fs.readFileSync(filePath, "utf8");
+  const locked = () => lockfile.checkSync(filePath, { stale: STALE_MS, realpath: false });
+  if (locked()) return false;
+
+  const previous = fs.openSync(filePath, "r");
+  const empty = `${filePath}.empty`;
+  try {
+    fs.rmSync(empty, { force: true });
+    fs.writeFileSync(empty, "", { flag: "wx" });
+    fs.renameSync(empty, filePath);
+    if (!locked()) return true;
+
+    // Restore only a write to the original file, never its idle PID. A
+    // long-running process can take the same lock twice with the same PID.
+    const pid = fs.readFileSync(previous, "utf8");
+    const published = pid !== oldPid || fs.fstatSync(previous, { bigint: true }).mtimeNs !== initial.mtimeNs;
+    if (published && fs.statSync(filePath).size === 0) fs.appendFileSync(filePath, pid);
+    return false;
+  } finally {
+    fs.closeSync(previous);
+  }
+}
+
 /**
  * Try to acquire a cross-process lock for a project operation.
  *
@@ -96,7 +126,7 @@ export async function acquireIdentityLock(
   const key = identityLockKey(projectId, operation);
   const filePath = lockFilePath(key);
 
-  // The lock file must exist before acquisition. Only the holder may publish a PID.
+  // Keep the PID path available to older clients. Only the holder may publish a PID.
   if (!fs.existsSync(filePath)) {
     fs.writeFileSync(filePath, "", { flag: "a" });
   }
@@ -107,6 +137,8 @@ export async function acquireIdentityLock(
   }
 
   try {
+    if (!publishPid && !retireWriterPid(filePath)) return false;
+
     const release = await lockfile.lock(filePath, {
       stale: STALE_MS,
       update: UPDATE_MS,
