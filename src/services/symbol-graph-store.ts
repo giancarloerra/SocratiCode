@@ -33,34 +33,9 @@ import type {
   SymbolGraphMeta,
   SymbolRef,
 } from "../types.js";
+import { retryOnClosedSocket } from "./closed-socket-retry.js";
 import { logger } from "./logger.js";
 import { getClient, isAlreadyExistsError } from "./qdrant.js";
-
-/** True when the error's cause chain holds a closed-socket error from undici or Node. */
-function isClosedSocketError(err: unknown): boolean {
-  let current: unknown = err;
-  for (let depth = 0; depth < 5 && current; depth++) {
-    const code = (current as { code?: unknown }).code;
-    if (code === "UND_ERR_SOCKET" || code === "EPIPE" || code === "ECONNRESET") return true;
-    current = (current as { cause?: unknown }).cause;
-  }
-  return false;
-}
-
-/**
- * Run a Qdrant request, and run it once more if it failed on a connection the
- * server had already closed. Every other failure, and a second failure,
- * propagate unchanged.
- */
-async function retryOnClosedSocket<T>(operation: string, request: () => Promise<T>): Promise<T> {
-  try {
-    return await request();
-  } catch (err) {
-    if (!isClosedSocketError(err)) throw err;
-    logger.warn("Symbol-graph Qdrant request hit a connection the server had closed; retrying once", { operation });
-    return request();
-  }
-}
 
 type SymbolStoreClient = Pick<
   QdrantClient,

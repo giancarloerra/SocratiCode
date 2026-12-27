@@ -198,6 +198,7 @@ src/
 │   ├── ollama.ts            # Ollama client — model availability, embedding calls
 │   ├── embeddings.ts        # Embedding generation with batching and task prefixes
 │   ├── qdrant.ts            # Qdrant client — collections, upsert, search, metadata
+│   ├── closed-socket-retry.ts  # One retry for a Qdrant request sent on a closed connection
 │   ├── indexer.ts           # Core indexing — file discovery, chunking, full/incremental
 │   ├── watcher.ts           # File system watcher via @parcel/watcher with debouncing
 │   ├── lock.ts              # Cross-process file-based locking via proper-lockfile
