@@ -326,6 +326,26 @@ describe("manual indexing mode", () => {
   });
 });
 
+describe("codebase_stop during removal", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it("does not report idle when an index lock is still held without a safe signal target", async () => {
+    mockIsProjectLocked.mockResolvedValue(true);
+    mockTerminateLockHolder.mockResolvedValue({ terminated: false, pid: null });
+    const result = await handleIndexTool("codebase_stop", { projectPath: TEST_PATH });
+    expect(result).toContain("index lock is still held");
+    expect(result).toContain("retry codebase_stop");
+  });
+
+  it("still reports idle when the lock has been released", async () => {
+    mockIsProjectLocked.mockResolvedValueOnce(true).mockResolvedValue(false);
+    const result = await handleIndexTool("codebase_stop", { projectPath: TEST_PATH });
+    expect(result).toContain("No indexing operation is currently running");
+  });
+});
+
 describe("codebase_remove — stops all in-flight operations before deleting", () => {
   beforeEach(() => {
     vi.resetAllMocks();

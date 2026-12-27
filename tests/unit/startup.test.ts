@@ -37,6 +37,7 @@ vi.mock("../../src/services/qdrant.js", () => ({
 }));
 
 vi.mock("../../src/services/indexer.js", () => ({
+  drainProjectRemovals: vi.fn().mockResolvedValue(undefined),
   getPersistedIndexingStatus: vi.fn(),
   indexProject: vi.fn(),
   updateProjectIndex: vi.fn(),
@@ -82,7 +83,7 @@ vi.mock("../../src/constants.js", async (importOriginal) => {
 import { collectionName, projectIdFromPath } from "../../src/config.js";
 import { isDockerAvailable, isQdrantRunning } from "../../src/services/docker.js";
 import { resumeGitRefresh, stopAllGitRefreshes } from "../../src/services/git-refresh.js";
-import { getIndexingInProgressProjects, getPersistedIndexingStatus, indexProject, requestCancellation, updateProjectIndex } from "../../src/services/indexer.js";
+import { drainProjectRemovals, getIndexingInProgressProjects, getPersistedIndexingStatus, indexProject, requestCancellation, updateProjectIndex } from "../../src/services/indexer.js";
 import { getLockHolderPid, releaseAllLocks } from "../../src/services/lock.js";
 import { logger } from "../../src/services/logger.js";
 import { getProjectMetadata, listCodebaseCollections } from "../../src/services/qdrant.js";
@@ -721,6 +722,17 @@ describe("awaitActiveIndexing", () => {
 // ── gracefulShutdown ─────────────────────────────────────────────────────
 
 describe("gracefulShutdown", () => {
+  it("waits for direct deletion before releasing its writer locks", async () => {
+    let finish!: () => void;
+    vi.mocked(drainProjectRemovals).mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    const shutdown = gracefulShutdown("SIGTERM");
+    await vi.waitFor(() => expect(drainProjectRemovals).toHaveBeenCalledOnce());
+    expect(mockReleaseAllLocks).not.toHaveBeenCalled();
+    finish();
+    await shutdown;
+    expect(mockReleaseAllLocks).toHaveBeenCalledOnce();
+  });
+
   it("requests cancellation for all in-progress projects", async () => {
     mockGetIndexingInProgress
       .mockReturnValueOnce(["/proj-a", "/proj-b"]) // for cancellation loop

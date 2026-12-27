@@ -407,7 +407,7 @@ export async function handleIndexTool(
           if (!(await isProjectLocked(resolved, operation))) return;
           await new Promise((r) => setTimeout(r, 200));
         }
-        logger.warn("Lock was not released within timeout after SIGTERM, proceeding with remove", {
+        logger.warn("Lock was not released within timeout after SIGTERM", {
           projectPath: resolved,
           operation,
         });
@@ -465,7 +465,7 @@ export async function handleIndexTool(
           logger.info("Sent SIGTERM to cross-process indexing before remove", { pid, projectPath: resolved });
           await waitForLockRelease("index");
         } else {
-          logger.warn("Failed to terminate cross-process indexing, proceeding with remove", { projectPath: resolved });
+          logger.warn("Could not stop cross-process indexing before removal", { projectPath: resolved });
         }
       }
 
@@ -536,6 +536,9 @@ export async function handleIndexTool(
             `You can manually kill it: kill ${pid}`,
             "All checkpointed progress is preserved — re-run codebase_index to resume.",
           ].join("\n");
+        }
+        if (await isProjectLocked(resolved, "index")) {
+          return `Cannot safely stop indexing for ${resolved}: the index lock is still held. Wait for local operations to finish and retry codebase_stop.`;
         }
       }
 

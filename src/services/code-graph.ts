@@ -47,7 +47,7 @@ import { createIgnoreFilter } from "./ignore.js";
 import { logger } from "./logger.js";
 import { gdscriptParserAvailable, setGdscriptParserAvailable } from "./parser-availability.js";
 import { deleteGraphData, describeQdrantError, getGraphMetadata, loadGraphData, loadGraphInputs, saveGraphData } from "./qdrant.js";
-import { assertNoReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
+import { assertNoReclamationBarrier, type ReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
 import {
   dropSymbolGraphCache,
   SymbolGraphCache,
@@ -677,13 +677,13 @@ export async function awaitGraphBuild(projectPath: string): Promise<void> {
 }
 
 /** Remove a persisted code graph from Qdrant and clear cache */
-export async function removeGraph(projectPath: string): Promise<void> {
+export async function removeGraph(projectPath: string, barrier?: ReclamationBarrier): Promise<void> {
   const resolved = path.resolve(projectPath);
   graphCache.delete(resolved);
-  const projectId = projectIdFromPath(resolved);
+  const projectId = barrier?.projectId ?? projectIdFromPath(resolved);
   const graphCollName = graphCollectionName(projectId);
-  await deleteGraphData(graphCollName);
-  await deleteSymbolGraphData(projectId);
+  await deleteGraphData(graphCollName, barrier);
+  await deleteSymbolGraphData(projectId, barrier);
   dropSymbolGraphCache(projectId);
   logger.info("Removed code graph", { projectPath: resolved });
 }
