@@ -163,7 +163,7 @@ describe("watcher (unit)", () => {
 
     it("acquires a cross-process lock", async () => {
       await startWatching(TEST_PROJECT);
-      expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false });
+      expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false, projectId: "test-project-id" });
     });
 
     it("skips if already watching (idempotent)", async () => {
@@ -197,7 +197,7 @@ describe("watcher (unit)", () => {
 
       expect(result).toBe(false);
       expect(isWatching(TEST_PROJECT)).toBe(false);
-      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch");
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
       expect(progress.some((m) => m.includes("Failed to start watching"))).toBe(true);
     });
 
@@ -317,7 +317,13 @@ describe("watcher (unit)", () => {
       await stopWatching(TEST_PROJECT);
       expect(isWatching(TEST_PROJECT)).toBe(false);
       expect(mockUnsubscribe).toHaveBeenCalled();
-      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch");
+      expect(mockReleaseProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", "test-project-id");
+    });
+
+    it("releases the original watch lock after switching branches", async () => {
+      await startWatching(TEST_PROJECT);
+      await mockProjectIdFromPath.withImplementation(() => "other-branch", () => stopWatching(TEST_PROJECT));
+      expect(mockReleaseProjectLock).toHaveBeenCalledExactlyOnceWith(RESOLVED_PROJECT, "watch", "test-project-id");
     });
 
     it("does nothing for a non-watched project", async () => {

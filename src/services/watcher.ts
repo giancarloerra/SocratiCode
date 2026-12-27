@@ -36,8 +36,8 @@ import {
 } from "./qdrant.js";
 import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
 
-/** Active subscriptions per project path */
-const subscriptions = new Map<string, AsyncSubscription>();
+/** The checkout can change before stop. Release the identity locked at start. */
+const subscriptions = new Map<string, AsyncSubscription & { projectId: string }>();
 
 /** Debounce timers per project */
 const debounceTimers = new Map<string, NodeJS.Timeout>();
@@ -247,8 +247,10 @@ export async function startWatching(
     return true;
   }
 
+  let projectId: string;
   try {
-    await assertNoReclamationBarrier(projectIdFromPath(resolvedPath));
+    projectId = projectIdFromPath(resolvedPath);
+    await assertNoReclamationBarrier(projectId);
   } catch (err) {
     const message = `Refusing to watch: ${err instanceof Error ? err.message : String(err)}`;
     logger.info(message, { projectPath: resolvedPath });
@@ -258,7 +260,7 @@ export async function startWatching(
 
   // Acquire cross-process lock for watching, non-reentrantly: a watch lock
   // this process already holds is another watcher's or reclamation's.
-  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false });
+  const lockAcquired = await acquireProjectLock(resolvedPath, "watch", undefined, { reentrant: false, projectId });
   if (!lockAcquired) {
     logger.info("Another process is already watching this project, skipping", { projectPath: resolvedPath });
     onProgress?.(`Another process is already watching ${resolvedPath}, skipping`);
@@ -486,7 +488,8 @@ export async function startWatching(
       },
     );
 
-    const subscription: AsyncSubscription = {
+    const subscription = {
+      projectId,
       unsubscribe: async () => {
         // Invalidate this closure before awaiting the native unsubscribe. An
         // active update may finish during that await and must not schedule a
@@ -503,7 +506,7 @@ export async function startWatching(
     return true;
   } catch (err) {
     // Release lock if subscription failed
-    await releaseProjectLock(resolvedPath, "watch");
+    await releaseProjectLock(resolvedPath, "watch", projectId);
     const message = err instanceof Error ? err.message : String(err);
     logger.error("Failed to start file watcher", { projectPath: resolvedPath, error: message });
     onProgress?.(`Failed to start watching ${resolvedPath}: ${message}`);
@@ -540,7 +543,7 @@ export async function stopWatching(projectPath: string): Promise<void> {
       debounceTimers.delete(resolvedPath);
     }
 
-    await releaseProjectLock(resolvedPath, "watch");
+    await releaseProjectLock(resolvedPath, "watch", subscription.projectId);
     logger.info("File watcher stopped", { projectPath: resolvedPath });
   }
 }
