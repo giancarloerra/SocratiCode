@@ -35,7 +35,7 @@ import type {
 } from "../types.js";
 import { retryOnClosedSocket } from "./closed-socket-retry.js";
 import { logger } from "./logger.js";
-import { getClient, isAlreadyExistsError } from "./qdrant.js";
+import { confirmMissingCollection, getClient, isAlreadyExistsError } from "./qdrant.js";
 import type { ReclamationBarrier } from "./reclamation-barrier.js";
 
 type SymbolStoreClient = Pick<
@@ -1324,7 +1324,7 @@ export async function cleanStaleGenerations(
 
 // ── Bulk delete ──────────────────────────────────────────────────────────
 
-/** Delete all symbol-graph data for a project (best-effort). */
+/** Delete all symbol-graph data. Best effort outside direct index removal. */
 export async function deleteSymbolGraphData(projectId: string, barrier?: ReclamationBarrier): Promise<void> {
   const qdrant = storeClient(barrier);
   const names = [
@@ -1337,14 +1337,18 @@ export async function deleteSymbolGraphData(projectId: string, barrier?: Reclama
     if (existing.collections.some((c) => c.name === name)) {
       try {
         await qdrant.deleteCollection(name);
-        collectionsReady.delete(name);
       } catch (err) {
         if (barrier?.isCompromised()) throw err;
-        logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
-          name,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        if (!barrier) {
+          logger.warn("deleteSymbolGraphData: deleteCollection failed (ignored)", {
+            name,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+        await confirmMissingCollection(name, err);
       }
+      collectionsReady.delete(name);
     }
   }
 }

@@ -266,15 +266,27 @@ export async function ensurePayloadIndex(collName: string, fieldName: string): P
   }
 }
 
-/** Delete a collection */
-export async function deleteCollection(name: string): Promise<void> {
+/** Only a missing collection makes a failed delete safe to treat as complete. */
+export async function confirmMissingCollection(name: string, err: unknown, operation = "deleteCollection", target = name): Promise<void> {
+  const status = (err as { status?: number })?.status ?? (err as { statusCode?: number })?.statusCode;
+  if (status === 404) {
+    const { collections } = await getClient().getCollections();
+    if (!collections.some((item) => item.name === name)) return;
+  }
+  throw wrapQdrantError(operation, { collection: target }, err);
+}
+
+/** Preserve best-effort cleanup outside direct index removal. */
+export async function deleteCollection(name: string, barrier?: ReclamationBarrier): Promise<void> {
   const qdrant = getClient();
   try {
     logger.warn("Deleting Qdrant collection", { collection: name });
+    barrier?.assertHeld();
     await qdrant.deleteCollection(name);
     logger.info("Deleted Qdrant collection", { collection: name });
   } catch (err) {
-    // collection may not exist
+    if (barrier?.isCompromised()) throw err;
+    if (barrier) return confirmMissingCollection(name, err);
     logger.info("deleteCollection: collection may not exist (ignored)", {
       collection: name,
       error: err instanceof Error ? err.message : String(err),
@@ -1971,18 +1983,29 @@ function readLayoutFingerprints(files: unknown, destination: Map<string, string>
   }
 }
 
+/** Direct removal must wait for the metadata delete and report incomplete writes. */
+async function removeMetadataPoint(operation: string, collName: string, barrier: ReclamationBarrier): Promise<void> {
+  barrier.assertHeld();
+  try {
+    const result = await getClient().delete(METADATA_COLLECTION, { points: [metadataPointId(collName)], wait: true });
+    if (result.status !== "completed") throw new Error(`Metadata deletion returned ${result.status}`);
+  } catch (err) {
+    if (barrier.isCompromised()) throw err;
+    return confirmMissingCollection(METADATA_COLLECTION, err, operation, collName);
+  }
+}
+
 /** Delete project metadata.
- * Errors are logged but not propagated (best-effort deletion). */
+ * Best effort outside direct index removal. */
 export async function deleteProjectMetadata(collName: string, barrier?: ReclamationBarrier): Promise<void> {
+  logger.warn("Deleting project metadata", { collName });
+  if (barrier) return removeMetadataPoint("deleteProjectMetadata", collName, barrier);
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(collName);
-    logger.warn("Deleting project metadata", { collName });
-    barrier?.assertHeld();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
-    if (barrier?.isCompromised()) throw err;
     logger.warn("deleteProjectMetadata failed (ignored)", {
       collName,
       error: err instanceof Error ? err.message : String(err),
@@ -2152,17 +2175,16 @@ export async function loadGraphInputs(graphCollName: string): Promise<GraphInput
 }
 
 /** Delete graph data from metadata.
- * Errors are logged but not propagated (best-effort deletion). */
+ * Best effort outside direct index removal. */
 export async function deleteGraphData(graphCollName: string, barrier?: ReclamationBarrier): Promise<void> {
+  logger.warn("Deleting graph data", { graphCollName });
+  if (barrier) return removeMetadataPoint("deleteGraphData", graphCollName, barrier);
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(graphCollName);
-    logger.warn("Deleting graph data", { graphCollName });
-    barrier?.assertHeld();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
-    if (barrier?.isCompromised()) throw err;
     logger.warn("deleteGraphData failed (ignored)", {
       graphCollName,
       error: err instanceof Error ? err.message : String(err),
@@ -2283,17 +2305,16 @@ export async function getContextMetadata(contextCollName: string): Promise<{
 }
 
 /** Delete context artifact metadata.
- * Errors are logged but not propagated (best-effort deletion). */
+ * Best effort outside direct index removal. */
 export async function deleteContextMetadata(contextCollName: string, barrier?: ReclamationBarrier): Promise<void> {
+  logger.warn("Deleting context metadata", { contextCollName });
+  if (barrier) return removeMetadataPoint("deleteContextMetadata", contextCollName, barrier);
   try {
     await ensureMetadataCollection();
     const qdrant = getClient();
     const id = metadataPointId(contextCollName);
-    logger.warn("Deleting context metadata", { contextCollName });
-    barrier?.assertHeld();
     await qdrant.delete(METADATA_COLLECTION, { points: [id] });
   } catch (err) {
-    if (barrier?.isCompromised()) throw err;
     logger.warn("deleteContextMetadata failed (ignored)", {
       contextCollName,
       error: err instanceof Error ? err.message : String(err),

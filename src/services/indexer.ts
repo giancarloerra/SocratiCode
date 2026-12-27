@@ -2554,7 +2554,7 @@ async function removeUnderBarrier(projectPath: string): Promise<void> {
   }
   try {
     barrier.assertHeld();
-    await deleteCollection(collection);
+    await deleteCollection(collection, barrier);
     barrier.assertHeld();
     await deleteProjectMetadata(collection, barrier);
     barrier.assertHeld();
