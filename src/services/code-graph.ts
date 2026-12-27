@@ -685,7 +685,7 @@ export async function removeGraph(projectPath: string, barrier?: ReclamationBarr
   const projectId = barrier?.projectId ?? projectIdFromPath(resolved);
   const graphCollName = graphCollectionName(projectId);
   await deleteGraphData(graphCollName, barrier);
-  await coordinateProject(projectId, async () => {
+  const removeSymbols = async () => {
     barrier?.assertHeld();
     const generation = cachedSymbolGraphGeneration(projectId);
     try {
@@ -697,7 +697,10 @@ export async function removeGraph(projectPath: string, barrier?: ReclamationBarr
       throw err;
     }
     dropSymbolGraphCache(projectId);
-  });
+  };
+  // Standalone removal must not queue behind a rebuild that started during deletion.
+  if (barrier) await coordinateProject(projectId, removeSymbols);
+  else await removeSymbols();
   logger.info("Removed code graph", { projectPath: resolved });
 }
 

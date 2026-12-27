@@ -135,7 +135,7 @@ vi.mock("../../src/services/qdrant.js", async (importOriginal) => {
 
 import { collectionName, graphCollectionName, projectIdFromPath, symgraphFileCollectionName, symgraphMetaCollectionName } from "../../src/config.js";
 import { hashContent, SOCRATICODE_VERSION } from "../../src/constants.js";
-import { buildCodeGraph, rebuildGraph, removeGraph, shouldRebuildGraph } from "../../src/services/code-graph.js";
+import { buildCodeGraph, getGraphBuildProgress, rebuildGraph, removeGraph, shouldRebuildGraph } from "../../src/services/code-graph.js";
 import { getImpactRadius, getSymbolContext } from "../../src/services/graph-impact.js";
 import type { GraphChangeSummary } from "../../src/services/graph-inputs.js";
 import { profileExtensionLanguageMap, resolveEffectiveIndexProfile } from "../../src/services/index-profile.js";
@@ -221,6 +221,39 @@ describe("symbol-graph-contract (End-to-End Pipeline on Disk)", () => {
     await Promise.all([loading, removing]);
     expect(await getSymbolGraphCache(projId)).toBeNull();
     expect(store.has(symgraphMetaCollectionName(projId))).toBe(false);
+  });
+
+  it("keeps both halves of a rebuild queued during standalone graph removal", async () => {
+    fs.writeFileSync(path.join(tmpDir, "first.ts"), "export function first() {}");
+    const { cache } = await runPipeline();
+    let release!: () => void;
+    const busy = new Promise<void>((resolve) => { release = resolve; });
+    const cleanup = coordinateProject(projId, () => busy);
+    let acknowledge!: () => void;
+    const pending = new Promise<void>((resolve) => { acknowledge = resolve; });
+    const deletePoints = clientInstance.delete;
+    const deleting = vi.spyOn(clientInstance, "delete").mockImplementationOnce(async (name, args) => {
+      await deletePoints(name, args);
+      await pending;
+    });
+    const removal = removeGraph(tmpDir);
+    try {
+      await vi.waitFor(() => expect(deleting).toHaveBeenCalledOnce());
+      fs.writeFileSync(path.join(tmpDir, "next.ts"), "export function next() {}");
+      const rebuild = rebuildGraph(tmpDir);
+      await vi.waitFor(() => expect(getGraphBuildProgress(tmpDir)?.phase).toBe("persisting symbols"));
+      acknowledge();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release();
+      await Promise.all([cleanup, removal, rebuild]);
+      expect((await loadGraphInputs(graphCollectionName(projId))).status).toBe("stored");
+      const current = await loadSymbolGraphMeta(projId);
+      expect(current?.fileCount).toBe(2);
+      expect(current?.generation).not.toBe(cache.meta.generation);
+    } finally {
+      acknowledge();
+      release();
+    }
   });
 
   it("extracts and disambiguates destructuring variable declarations", async () => {

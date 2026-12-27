@@ -378,12 +378,12 @@ export async function getSymbolGraphCache(
   const inFlight = cacheLoadPromises.get(projectId);
   if (inFlight) return inFlight;
 
-  // A cold read must finish publishing before a removal can clear its generation.
-  const promise = coordinateProject(projectId, async () => {
+  const promise: Promise<SymbolGraphCache | null> = coordinateProject(projectId, async () => {
     const published = cacheRegistry.get(projectId);
     if (published) return published;
     const meta = await loadSymbolGraphMeta(projectId);
-    if (!meta) return null;
+    // Standalone removal can invalidate this read while the request is in flight.
+    if (!meta || cacheLoadPromises.get(projectId) !== promise) return null;
     const cache = new SymbolGraphCache(projectId, meta);
     setActiveSymbolGraphGeneration(projectId, meta.generation);
     cacheRegistry.set(projectId, cache);
@@ -394,7 +394,7 @@ export async function getSymbolGraphCache(
   try {
     return await promise;
   } finally {
-    cacheLoadPromises.delete(projectId);
+    if (cacheLoadPromises.get(projectId) === promise) cacheLoadPromises.delete(projectId);
   }
 }
 
@@ -423,6 +423,7 @@ export function dropSymbolGraphCacheGeneration(
 /** Remove a project's cache from the registry. */
 export function dropSymbolGraphCache(projectId: string): void {
   cacheRegistry.delete(projectId);
+  cacheLoadPromises.delete(projectId);
 }
 
 /** Reset all caches (testing only). */
