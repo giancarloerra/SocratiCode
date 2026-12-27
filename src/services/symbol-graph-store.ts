@@ -643,7 +643,8 @@ export async function loadSymbolGraphMeta(
 ): Promise<SymbolGraphMeta | null> {
   try {
     const collName = symgraphMetaCollectionName(projectId);
-    await ensureCollection(collName);
+    // A read queued behind removal must not recreate the deleted collection.
+    await collectionsInFlight.get(collName);
     const qdrant = storeClient();
     const points = await qdrant.retrieve(collName, {
       ids: [metaPointId(projectId)],
@@ -660,6 +661,7 @@ export async function loadSymbolGraphMeta(
     }
     return meta;
   } catch (err) {
+    if ((err as { status?: number })?.status === 404) return null;
     logger.warn("loadSymbolGraphMeta failed (returning null)", {
       projectId,
       error: err instanceof Error ? err.message : String(err),

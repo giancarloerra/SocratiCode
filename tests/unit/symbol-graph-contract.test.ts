@@ -133,7 +133,7 @@ vi.mock("../../src/services/qdrant.js", async (importOriginal) => {
   };
 });
 
-import { collectionName, graphCollectionName, projectIdFromPath, symgraphFileCollectionName } from "../../src/config.js";
+import { collectionName, graphCollectionName, projectIdFromPath, symgraphFileCollectionName, symgraphMetaCollectionName } from "../../src/config.js";
 import { hashContent, SOCRATICODE_VERSION } from "../../src/constants.js";
 import { buildCodeGraph, rebuildGraph, removeGraph, shouldRebuildGraph } from "../../src/services/code-graph.js";
 import { getImpactRadius, getSymbolContext } from "../../src/services/graph-impact.js";
@@ -220,6 +220,7 @@ describe("symbol-graph-contract (End-to-End Pipeline on Disk)", () => {
     resume();
     await Promise.all([loading, removing]);
     expect(await getSymbolGraphCache(projId)).toBeNull();
+    expect(store.has(symgraphMetaCollectionName(projId))).toBe(false);
   });
 
   it("extracts and disambiguates destructuring variable declarations", async () => {
