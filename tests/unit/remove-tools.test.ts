@@ -308,6 +308,7 @@ describe("manual indexing mode", () => {
     const refusal = { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, skipped };
     mockUpdateProjectIndex.mockResolvedValueOnce(refusal);
     const result = await handleIndexTool(name, { projectPath: TEST_PATH, action: "start" });
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(TEST_PATH, expect.any(Function), undefined, undefined, true);
     expect(result).toContain(skipped);
     expect(result).not.toMatch(/Updated project index|already up to date|Started watching/);
     expect(mockStartWatchingAutomatically).not.toHaveBeenCalled();

@@ -1416,6 +1416,7 @@ export async function indexProject(
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
+  reportSkipped = false,
 ): Promise<{ filesIndexed: number; chunksCreated: number; cancelled: boolean; skipped?: string }> {
   // Register dynamic AST grammars for AST-aware chunking
   ensureDynamicLanguages();
@@ -1426,7 +1427,7 @@ export async function indexProject(
   const reclaimed = await reclamationRefusal(resolvedPath, projectId);
   if (reclaimed) {
     onProgress?.(reclaimed);
-    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: reclaimed } : {}) };
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target || reportSkipped ? { skipped: reclaimed } : {}) };
   }
 
   // Cross-process lock, taken non-reentrantly: a lock this process already
@@ -1442,7 +1443,7 @@ export async function indexProject(
     const msg = "Another process is already indexing this project, skipping";
     logger.info(msg, { projectPath: resolvedPath });
     onProgress?.(msg);
-    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target || reportSkipped ? { skipped: msg } : {}) };
   }
   const signal = beginIndexCancellation(resolvedPath);
   try {

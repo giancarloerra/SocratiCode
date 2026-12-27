@@ -263,7 +263,11 @@ async function resumeProject(
     logger.info("Auto-resume: detected incomplete index, resuming indexing", { projectPath: resolvedPath });
     const resumeOnProgress = (msg: string) => logger.info(msg, { tool: "auto-resume", projectPath: resolvedPath });
     try {
-      const result = await indexProject(resolvedPath, resumeOnProgress);
+      const result = await indexProject(resolvedPath, resumeOnProgress, undefined, undefined, true);
+      if (result.skipped) {
+        logger.warn("Auto-resume: checkpoint recovery skipped", { projectPath: resolvedPath, reason: result.skipped });
+        return;
+      }
       logger.info("Auto-resume: incomplete index recovery completed", {
         projectPath: resolvedPath,
         filesIndexed: result.filesIndexed,
@@ -309,7 +313,11 @@ async function resumeProject(
   // runs in the background, so this blocks nothing user-facing).
   // Note: updateProjectIndex handles code graph rebuild internally.
   try {
-    const result = await updateProjectIndex(resolvedPath);
+    const result = await updateProjectIndex(resolvedPath, undefined, undefined, undefined, true);
+    if (result.skipped) {
+      logger.warn("Auto-resume: catch-up skipped", { projectPath: resolvedPath, reason: result.skipped });
+      return;
+    }
     const changed = result.added + result.updated + result.removed;
     if (changed > 0) {
       logger.info("Auto-resume: incremental update completed", {

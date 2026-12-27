@@ -108,6 +108,7 @@ const mockReleaseAllLocks = vi.mocked(releaseAllLocks);
 
 // A plausible project path for tests
 const TEST_PROJECT = "/tmp/test-project";
+const catchUpArgs = [undefined, undefined, undefined, true] as const;
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -248,6 +249,23 @@ describe("autoResumeIndexedProjects", () => {
     );
   });
 
+  it.each(["completed", "in-progress"] as const)("does not report a refused %s index as resumed", async (status) => {
+    mockListCollections.mockResolvedValue([collectionName(projectIdFromPath(TEST_PROJECT))]);
+    mockGetPersistedStatus.mockResolvedValue(status);
+    mockGetLockHolderPid.mockResolvedValue(null);
+    mockIsWatching.mockReturnValue(false);
+    const skipped = "Refusing to index: project is being reclaimed";
+    if (status === "completed") {
+      mockUpdateProjectIndex.mockResolvedValueOnce({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, skipped });
+    } else {
+      mockIndexProject.mockResolvedValueOnce({ filesIndexed: 0, chunksCreated: 0, cancelled: false, skipped });
+    }
+    await autoResumeIndexedProjects(TEST_PROJECT);
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining("skipped"), expect.objectContaining({ reason: skipped }));
+    expect(logger.info).not.toHaveBeenCalledWith(expect.stringMatching(/up to date|recovery completed/), expect.anything());
+    if (status === "in-progress") expect(mockStartWatchingAutomatically).not.toHaveBeenCalled();
+  });
+
   it("resumes incomplete index when no lock holder exists", async () => {
     const pid = projectIdFromPath(TEST_PROJECT);
     const coll = collectionName(pid);
@@ -260,7 +278,7 @@ describe("autoResumeIndexedProjects", () => {
 
     await autoResumeIndexedProjects(TEST_PROJECT);
 
-    expect(mockIndexProject).toHaveBeenCalledWith(TEST_PROJECT, expect.any(Function));
+    expect(mockIndexProject).toHaveBeenCalledWith(TEST_PROJECT, expect.any(Function), undefined, undefined, true);
     expect(logger.info).toHaveBeenCalledWith(
       "Auto-resume: detected incomplete index, resuming indexing",
       expect.objectContaining({ projectPath: TEST_PROJECT }),
@@ -321,7 +339,7 @@ describe("autoResumeIndexedProjects", () => {
     await autoResumeIndexedProjects(TEST_PROJECT);
 
     expect(mockStartWatchingAutomatically).toHaveBeenCalledWith(TEST_PROJECT);
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(TEST_PROJECT);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(TEST_PROJECT, ...catchUpArgs);
 
     await vi.waitFor(() => {
       expect(logger.info).toHaveBeenCalledWith(
@@ -471,17 +489,17 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
     const run = autoResumeIndexedProjects();
 
     await vi.waitFor(() => {
-      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA);
+      expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA, ...catchUpArgs);
     });
     // The whole point of sequential resume: B has not been touched while A's
     // update is still in flight.
-    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(dirB, ...catchUpArgs);
     expect(mockStartWatchingAutomatically).not.toHaveBeenCalledWith(dirB);
 
     resolveA(noChanges);
     await run;
 
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB, ...catchUpArgs);
     expect(mockStartWatchingAutomatically).toHaveBeenCalledWith(dirA);
     expect(mockStartWatchingAutomatically).toHaveBeenCalledWith(dirB);
   });
@@ -496,8 +514,8 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
       "Auto-resume: listed project directory does not exist, skipping",
       expect.objectContaining({ projectPath: missing }),
     );
-    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(missing);
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(missing, ...catchUpArgs);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB, ...catchUpArgs);
   });
 
   it("warns (not info) when an explicitly listed project is not indexed", async () => {
@@ -544,8 +562,8 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
     // =all mode would have read per-collection metadata; the explicit list
     // must win, so metadata is never consulted.
     expect(mockGetProjectMetadata).not.toHaveBeenCalled();
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA);
-    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA, ...catchUpArgs);
+    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(dirB, ...catchUpArgs);
   });
 
   // ── SOCRATICODE_AUTO_RESUME=all ─────────────────────────────────────────
@@ -558,8 +576,8 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
 
     await autoResumeIndexedProjects();
 
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA);
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA, ...catchUpArgs);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB, ...catchUpArgs);
     // Sequential: A's update was invoked before B's.
     const orderA = mockUpdateProjectIndex.mock.invocationCallOrder[
       mockUpdateProjectIndex.mock.calls.findIndex(([p]) => p === dirA)
@@ -582,8 +600,8 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
       expect.stringContaining("no stored path"),
       expect.objectContaining({ collection: collA }),
     );
-    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(dirA);
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(dirA, ...catchUpArgs);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB, ...catchUpArgs);
   });
 
   it("=all warns and skips stored paths that no longer exist on disk", async () => {
@@ -599,8 +617,8 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
       "Auto-resume: indexed project directory no longer exists, skipping",
       expect.objectContaining({ projectPath: gone }),
     );
-    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(gone);
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).not.toHaveBeenCalledWith(gone, ...catchUpArgs);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB, ...catchUpArgs);
   });
 
   it("=all continues with remaining projects when one resume fails", async () => {
@@ -621,7 +639,7 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
       "Auto-resume: project resume failed, continuing with remaining projects",
       expect.objectContaining({ projectPath: dirA, error: "Qdrant hiccup" }),
     );
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirB, ...catchUpArgs);
   });
 
   it("=all logs and does nothing when no projects are indexed", async () => {
@@ -649,7 +667,7 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
       "Auto-resume: failed to start watcher, continuing with incremental catch-up",
       expect.objectContaining({ projectPath: dirA, error: "inotify limit reached" }),
     );
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA, ...catchUpArgs);
   });
 
   it("unrecognized SOCRATICODE_AUTO_RESUME value warns and falls back to default cwd behavior", async () => {
@@ -664,7 +682,7 @@ describe("autoResumeIndexedProjects (multi-project modes)", () => {
     );
     // Default behavior still runs for the provided (cwd) project.
     expect(mockStartWatchingAutomatically).toHaveBeenCalledWith(dirA);
-    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA);
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(dirA, ...catchUpArgs);
   });
 });
 
