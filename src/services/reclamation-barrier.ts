@@ -118,7 +118,8 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
         throw new ReclamationBarrierError(projectId, [
           "removal lock lost. Removal may be incomplete. Do not retry automatically.",
           "Run codebase_prune without apply to inspect what remains for this project ID.",
-          "Verify the current checkout and get fresh confirmation before any further deletion. The branch may have changed or the index may have been rebuilt.",
+          "Prune refuses an in-progress checkpoint. Verify the original project ID on the selected checkout and get fresh confirmation before requesting codebase_remove again.",
+          "The branch may have changed or the index may have been rebuilt.",
         ].join(" "), cause);
       }
     },

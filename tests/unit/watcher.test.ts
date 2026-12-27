@@ -166,6 +166,16 @@ describe("watcher (unit)", () => {
       expect(mockAcquireProjectLock).toHaveBeenCalledWith(RESOLVED_PROJECT, "watch", undefined, { reentrant: false, projectId: "test-project-id" });
     });
 
+    it("releases the original lock without subscribing if the checkout changes during startup", async () => {
+      const watcher = await import("@parcel/watcher");
+      mockProjectIdFromPath.mockReturnValueOnce("original-branch");
+      const progress: string[] = [];
+      expect(await startWatching(TEST_PROJECT, (message) => progress.push(message))).toBe(false);
+      expect(progress.join(" ")).toMatch(/changed/i);
+      expect(watcher.default.subscribe).not.toHaveBeenCalled();
+      expect(mockReleaseProjectLock).toHaveBeenCalledExactlyOnceWith(RESOLVED_PROJECT, "watch", "original-branch");
+    });
+
     it("skips if already watching (idempotent)", async () => {
       const progress: string[] = [];
       await startWatching(TEST_PROJECT);

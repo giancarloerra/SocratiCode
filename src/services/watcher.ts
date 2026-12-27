@@ -292,6 +292,9 @@ export async function startWatching(
   let extensionLanguageMap: Map<string, string> | null = null;
 
   try {
+    if (projectIdFromPath(resolvedPath) !== projectId) {
+      throw new Error("Project identity changed while starting the watcher. Verify the checkout before retrying.");
+    }
     const scheduleUpdate = () => {
       if (!watcherActive) return;
       if (updateRunning) {

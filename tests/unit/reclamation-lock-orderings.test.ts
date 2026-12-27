@@ -315,6 +315,7 @@ describe("direct index removal", () => {
     await expect(removal).rejects.toThrow(/lock.*lost/);
     await expect(removal).rejects.toThrow(identity);
     await expect(removal).rejects.toThrow(/do not retry automatically/i);
+    await expect(removal).rejects.toThrow(/prune without apply.*checkpoint.*original project ID.*codebase_remove/i);
     await expect(removal).rejects.toThrow(/confirm.*rebuilt/i);
     expect(storeWrites).toHaveBeenCalledOnce();
     expect(isReclamationBarrierHeld(identity)).toBe(false);
