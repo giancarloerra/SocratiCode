@@ -2560,6 +2560,10 @@ async function removeUnderBarrier(projectPath: string): Promise<void> {
     await removeAllArtifacts(resolvedPath, barrier);
     barrier.assertHeld();
     invalidateProjectHashesForIdentity(projectId);
+  } catch (err) {
+    // A failed delete can skip the next ownership check.
+    if (!(err instanceof ReclamationBarrierError)) barrier.assertHeld(err);
+    throw err;
   } finally {
     await barrier.release();
   }

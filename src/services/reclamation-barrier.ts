@@ -17,8 +17,10 @@ export class ReclamationBarrierError extends Error {
   constructor(
     readonly projectId: string,
     detail: string,
+    cause?: unknown,
   ) {
-    super(`Project ${projectId} is being reclaimed: ${detail}`);
+    const reason = cause === undefined ? "" : ` Request failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+    super(`Project ${projectId} is being reclaimed: ${detail}${reason}`, cause === undefined ? undefined : { cause });
     this.name = "ReclamationBarrierError";
   }
 }
@@ -51,7 +53,7 @@ export async function withWriterLock<T>(projectId: string, operation: WriterOper
 
 export interface ReclamationBarrier {
   readonly projectId: string;
-  assertHeld(): void;
+  assertHeld(cause?: unknown): void;
   /** True once proper-lockfile reported any barrier lock lost; the delete must not proceed. */
   isCompromised(): boolean;
   release(): Promise<void>;
@@ -111,13 +113,13 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
 
   return {
     projectId,
-    assertHeld() {
+    assertHeld(cause) {
       if (compromised) {
         throw new ReclamationBarrierError(projectId, [
           "removal lock lost. Removal may be incomplete. Do not retry automatically.",
           "Run codebase_prune without apply to inspect what remains for this project ID.",
           "Verify the current checkout and get fresh confirmation before any further deletion. The branch may have changed or the index may have been rebuilt.",
-        ].join(" "));
+        ].join(" "), cause);
       }
     },
     isCompromised: () => compromised,

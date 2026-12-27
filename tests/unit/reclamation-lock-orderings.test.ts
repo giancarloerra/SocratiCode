@@ -76,6 +76,7 @@ import {
   isReclamationBarrierHeld,
   resetReclamationBarriers,
 } from "../../src/services/reclamation-barrier.js";
+import { cachedSymbolGraphGeneration, resetSymbolGraphCacheRegistry, SymbolGraphCache, setSymbolGraphCache } from "../../src/services/symbol-graph-cache.js";
 import { startWatching, stopWatching } from "../../src/services/watcher.js";
 
 const LOCK_DIR = path.join(os.tmpdir(), "socraticode-locks");
@@ -104,6 +105,7 @@ afterEach(async () => {
   await stopWatching(project).catch(() => {});
   await releaseAllLocks();
   resetReclamationBarriers();
+  resetSymbolGraphCacheRegistry();
   vi.unstubAllEnvs();
   fs.rmSync(project, { recursive: true, force: true });
   for (const operation of ["prune", "index", "watch", "graph", "context"]) {
@@ -239,6 +241,52 @@ describe("direct index removal", () => {
     expect(storeWrites.mock.calls.map(([name]) => name)).toEqual([
       collectionName(identity), collectionName(identity), graphCollectionName(identity), first,
     ]);
+  });
+
+  it("keeps the request failure and recovery guidance when removal loses its lock", async () => {
+    const failure = new Error("metadata delete failed");
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementationOnce(() => {}).mockImplementationOnce(() => {
+        options?.onCompromised?.(new Error("lost lock"));
+        throw failure;
+      });
+      return async () => {};
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toMatchObject({
+      projectId: identity,
+      cause: failure,
+      message: expect.stringMatching(/lock lost.*do not retry automatically.*metadata delete failed/i),
+    });
+    expect(storeWrites).toHaveBeenCalledTimes(2);
+    expect(lockFilesHeld()).toEqual([]);
+  });
+
+  it.each([
+    { generation: "original", replace: false },
+    { generation: undefined, replace: false },
+    { generation: "original", replace: true },
+  ])("retires only the interrupted symbol graph ($generation, replacement: $replace)", async ({ generation, replace }) => {
+    const meta = {
+      projectId: identity, generation, schemaVersion: generation ? 2 as const : 1 as const, builtAt: 1,
+      symbolCount: 1, edgeCount: 0, fileCount: 1, unresolvedEdgePct: 0,
+    };
+    setSymbolGraphCache(new SymbolGraphCache(identity, meta));
+    expect(cachedSymbolGraphGeneration(identity)).toBeDefined();
+    const first = symgraphMetaCollectionName(identity);
+    symbolCollections.mockResolvedValueOnce({ collections: [{ name: first }, { name: symgraphFileCollectionName(identity) }] });
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementation((name) => {
+        if (name !== first) return;
+        options?.onCompromised?.(new Error("lost lock"));
+        if (replace) setSymbolGraphCache(new SymbolGraphCache(identity, { ...meta, generation: "replacement" }));
+      });
+      return async () => {};
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toThrow(/lock lost/);
+    expect(cachedSymbolGraphGeneration(identity)).toBe(replace ? "replacement" : undefined);
+    expect(storeWrites).toHaveBeenCalledTimes(4);
   });
 
   it("keeps new writers out during deletion and releases the locks on failure", async () => {

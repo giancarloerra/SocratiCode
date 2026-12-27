@@ -49,7 +49,9 @@ import { gdscriptParserAvailable, setGdscriptParserAvailable } from "./parser-av
 import { deleteGraphData, describeQdrantError, getGraphMetadata, loadGraphData, loadGraphInputs, saveGraphData } from "./qdrant.js";
 import { assertNoReclamationBarrier, type ReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
 import {
+  cachedSymbolGraphGeneration,
   dropSymbolGraphCache,
+  dropSymbolGraphCacheGeneration,
   SymbolGraphCache,
   setSymbolGraphCache,
 } from "./symbol-graph-cache.js";
@@ -683,8 +685,19 @@ export async function removeGraph(projectPath: string, barrier?: ReclamationBarr
   const projectId = barrier?.projectId ?? projectIdFromPath(resolved);
   const graphCollName = graphCollectionName(projectId);
   await deleteGraphData(graphCollName, barrier);
-  await deleteSymbolGraphData(projectId, barrier);
-  dropSymbolGraphCache(projectId);
+  await coordinateProject(projectId, async () => {
+    barrier?.assertHeld();
+    const generation = cachedSymbolGraphGeneration(projectId);
+    try {
+      await deleteSymbolGraphData(projectId, barrier);
+      barrier?.assertHeld();
+    } catch (err) {
+      // A replacement may already have published a new graph after lock loss.
+      if (barrier?.isCompromised()) dropSymbolGraphCacheGeneration(projectId, generation);
+      throw err;
+    }
+    dropSymbolGraphCache(projectId);
+  });
   logger.info("Removed code graph", { projectPath: resolved });
 }
 

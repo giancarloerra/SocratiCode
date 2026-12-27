@@ -135,7 +135,7 @@ vi.mock("../../src/services/qdrant.js", async (importOriginal) => {
 
 import { collectionName, graphCollectionName, projectIdFromPath, symgraphFileCollectionName } from "../../src/config.js";
 import { hashContent, SOCRATICODE_VERSION } from "../../src/constants.js";
-import { buildCodeGraph, rebuildGraph, shouldRebuildGraph } from "../../src/services/code-graph.js";
+import { buildCodeGraph, rebuildGraph, removeGraph, shouldRebuildGraph } from "../../src/services/code-graph.js";
 import { getImpactRadius, getSymbolContext } from "../../src/services/graph-impact.js";
 import type { GraphChangeSummary } from "../../src/services/graph-inputs.js";
 import { profileExtensionLanguageMap, resolveEffectiveIndexProfile } from "../../src/services/index-profile.js";
@@ -198,6 +198,29 @@ describe("symbol-graph-contract (End-to-End Pipeline on Disk)", () => {
     if (!cache) throw new Error("Failed to load symbol graph cache");
     return { fileGraph, cache };
   }
+
+  it("does not restore a removed graph from a metadata read already in flight", async () => {
+    await saveSymbolGraphMeta(projId, {
+      projectId: projId, schemaVersion: 2, generation: "old", builtAt: 1,
+      symbolCount: 1, edgeCount: 0, fileCount: 1, unresolvedEdgePct: 0,
+    });
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    const retrieve = clientInstance.retrieve;
+    const read = vi.spyOn(clientInstance, "retrieve").mockImplementationOnce(async (name, args) => {
+      const rows = await retrieve(name, args);
+      await paused;
+      return rows;
+    });
+    const loading = getSymbolGraphCache(projId);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+    const removing = removeGraph(tmpDir);
+    // Allow the in-memory store's deletion promises to settle while the read is paused.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    resume();
+    await Promise.all([loading, removing]);
+    expect(await getSymbolGraphCache(projId)).toBeNull();
+  });
 
   it("extracts and disambiguates destructuring variable declarations", async () => {
     fs.mkdirSync(path.join(tmpDir, "src"), { recursive: true });
