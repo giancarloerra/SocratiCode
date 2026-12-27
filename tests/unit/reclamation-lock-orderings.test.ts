@@ -358,6 +358,8 @@ describe("reclamation holds the writer's lock before the writer asks", () => {
     const result = await updateProjectIndex(project);
 
     expect(result).toEqual({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false });
+    const reported = await updateProjectIndex(project, undefined, undefined, undefined, true);
+    expect(reported.skipped).toContain("Another process is already indexing");
     expect(storeWrites).not.toHaveBeenCalled();
     expect(holdsIdentityLock(identity, "index")).toBe(true);
     await releaseIdentityLock(identity, "index");

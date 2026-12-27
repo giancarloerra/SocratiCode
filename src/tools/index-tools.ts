@@ -355,7 +355,7 @@ export async function handleIndexTool(
       const gitOperation = await prepareGitIndex(resolved, updateExtraExts.size > 0 ? updateExtraExts : undefined);
       let result: Awaited<ReturnType<typeof updateProjectIndex>>;
       try {
-        result = await updateProjectIndex(projectPath, onProgress, updateExtraExts.size > 0 ? updateExtraExts : undefined, gitOperation?.target);
+        result = await updateProjectIndex(projectPath, onProgress, updateExtraExts.size > 0 ? updateExtraExts : undefined, gitOperation?.target, true);
         await finishGitIndex(resolved, gitOperation, result);
       } catch (err) {
         await finishGitIndex(resolved, gitOperation, { cancelled: false, skipped: err instanceof Error ? err.message : String(err) });
@@ -373,8 +373,8 @@ export async function handleIndexTool(
         ...progressMessages,
       ];
 
-      // Auto-start watcher after successful update (not cancelled)
-      if (!result.cancelled && !isWatching(resolved)) {
+      // Auto-start only after the update actually ran.
+      if (!result.cancelled && !result.skipped && !isWatching(resolved)) {
         const started = await startWatchingAutomatically(resolved);
         if (started) {
           logger.info("Auto-started file watcher after update", { projectPath: resolved });
@@ -563,7 +563,8 @@ export async function handleIndexTool(
         const resolved = path.resolve(projectPath);
         let updateSummary = "";
         try {
-          const result = await updateProjectIndex(resolved, onProgress);
+          const result = await updateProjectIndex(resolved, onProgress, undefined, undefined, true);
+          if (result.skipped) return `Watcher catch-up skipped: ${result.skipped}. Retry codebase_watch start after the operation finishes.`;
           const changed = result.added + result.updated + result.removed;
           if (changed > 0) {
             updateSummary = `\nCaught up ${changed} change(s) since last session: ${result.added} added, ${result.updated} updated, ${result.removed} removed.`;

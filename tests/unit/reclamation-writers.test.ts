@@ -106,6 +106,12 @@ describe.each(refusals)("writers stop on %s", (_what, makeAnswer) => {
     expect(mockAcquireProjectLock).not.toHaveBeenCalled();
   });
 
+  it("reports the skip reason when a tool needs to distinguish refusal from a clean index", async () => {
+    const result = await updateProjectIndex(project, undefined, undefined, undefined, true);
+    expect(result.skipped).toContain(barrierAnswer?.message);
+    expect(mockAcquireProjectLock).not.toHaveBeenCalled();
+  });
+
   it("startWatching answers false and takes no lock", async () => {
     const progress: string[] = [];
     expect(await startWatching(project, (message) => progress.push(message))).toBe(false);

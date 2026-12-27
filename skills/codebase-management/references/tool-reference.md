@@ -37,7 +37,7 @@ Incrementally update an existing index. Only re-indexes changed files.
 **Key behaviours:**
 - Runs synchronously (blocking), unlike `codebase_index`
 - Only processes files changed since last index (via content hash comparison)
-- Auto-starts file watcher if not already active and `SOCRATICODE_WATCHER=auto`
+- After a successful update, starts the file watcher if inactive and `SOCRATICODE_WATCHER=auto`. If a lock blocks the update, check the target and retry after the operation finishes.
 - Usually not needed if the file watcher is running
 - In `git` mode, explicitly refreshes working-tree edits without waiting for a ref/HEAD change
 
@@ -60,6 +60,7 @@ Remove a project's entire index from the vector database.
 - Waits for in-flight graph builds to finish before deletion
 - May refuse if an indexing batch cannot drain within 5 minutes or another local operation still holds a writer lock.
 - Do not repeat an interrupted removal automatically. Use `codebase_prune` without `apply` to inspect the original project ID. Prune refuses to delete an in-progress checkpoint. Before requesting `codebase_remove` again, reselect the original checkout, verify its ID and get fresh confirmation. If you cannot verify the target, stop. The same path can select another branch, and the same ID can refer to a rebuilt index.
+- After an interruption, indexed context may still be searchable even if the code index is gone. Check the context collection in the prune inventory before treating removal as complete.
 - If removal is refused, refresh may already have stopped. To keep the index, wait for local operations to finish and run `codebase_update`. If its result or progress says the update was skipped, retry after the lock is released. Check `codebase_status` after a successful update. In manual mode, restart a previously running watcher with `codebase_watch` and `action: "start"`.
 - For a shared index, stop writes on the other hosts before removal. Locks apply only on the current host.
 
@@ -124,7 +125,7 @@ Start/stop/status of live file watching.
 **Returns:** Action result or list of watched projects.
 
 **Key behaviours:**
-- `start`: Runs catch-up incremental update first, then starts debounced file watcher
+- `start`: Runs catch-up first. If a lock blocks the update, the tool reports the skip and does not start a new watcher. Retry after the operation finishes.
 - `stop`: Stops same-process watcher (cross-process watchers unaffected)
 - `status`: Lists all watched projects including cross-process watchers
 - Detects if another process already watches the same project
