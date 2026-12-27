@@ -48,6 +48,7 @@ vi.mock("../../src/services/indexer.js", () => ({
   isIndexingInProgress: (...args: unknown[]) => mockIsIndexingInProgress(...(args as [string])),
   requestCancellation: (...args: unknown[]) => mockRequestCancellation(...(args as [string])),
   removeProjectIndex: (...args: unknown[]) => mockRemoveProjectIndex(...(args as [string])),
+  runProjectRemoval: (remove: () => Promise<string>) => remove(),
   getIndexingProgress: (...args: unknown[]) => mockGetIndexingProgress(...(args as [string])),
   setIndexingProgress: (...args: unknown[]) => mockSetIndexingProgress(...args),
   indexProject: (...args: unknown[]) => mockIndexProject(...args),

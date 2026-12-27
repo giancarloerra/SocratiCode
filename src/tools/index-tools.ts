@@ -9,7 +9,7 @@ import type { InfraProgressCallback } from "../services/docker.js";
 import { ensureQdrantReady, isDockerAvailable } from "../services/docker.js";
 import { finishGitIndex, gitRefreshStatus, prepareGitIndex, stopGitRefresh, withGitRefreshNotice } from "../services/git-refresh.js";
 import { ensureEffectiveEmbeddingReady } from "../services/index-profile.js";
-import { getIndexingInProgressProjects, getIndexingProgress, indexProject, invalidateProjectHashesForIdentity, isIndexingInProgress, removeProjectIndex, requestCancellation, setIndexingProgress, updateProjectIndex } from "../services/indexer.js";
+import { getIndexingInProgressProjects, getIndexingProgress, indexProject, invalidateProjectHashesForIdentity, isIndexingInProgress, removeProjectIndex, requestCancellation, runProjectRemoval, setIndexingProgress, updateProjectIndex } from "../services/indexer.js";
 import { isProjectIdentityLocked, isProjectLocked, terminateLockHolder } from "../services/lock.js";
 import { logger } from "../services/logger.js";
 import {
@@ -493,7 +493,7 @@ export async function handleIndexTool(
         ].join("\n");
       }
 
-      return reclaimProjectIdentity(identity, confirmationToken);
+      return runProjectRemoval(() => reclaimProjectIdentity(identity, confirmationToken));
     }
 
     case "codebase_stop": {
