@@ -355,7 +355,7 @@ export async function handleIndexTool(
       const gitOperation = await prepareGitIndex(resolved, updateExtraExts.size > 0 ? updateExtraExts : undefined);
       let result: Awaited<ReturnType<typeof updateProjectIndex>>;
       try {
-        result = await updateProjectIndex(projectPath, onProgress, updateExtraExts.size > 0 ? updateExtraExts : undefined, gitOperation?.target);
+        result = await updateProjectIndex(projectPath, onProgress, updateExtraExts.size > 0 ? updateExtraExts : undefined, gitOperation?.target, true);
         await finishGitIndex(resolved, gitOperation, result);
       } catch (err) {
         await finishGitIndex(resolved, gitOperation, { cancelled: false, skipped: err instanceof Error ? err.message : String(err) });
@@ -373,8 +373,8 @@ export async function handleIndexTool(
         ...progressMessages,
       ];
 
-      // Auto-start watcher after successful update (not cancelled)
-      if (!result.cancelled && !isWatching(resolved)) {
+      // Auto-start only after the update actually ran.
+      if (!result.cancelled && !result.skipped && !isWatching(resolved)) {
         const started = await startWatchingAutomatically(resolved);
         if (started) {
           logger.info("Auto-started file watcher after update", { projectPath: resolved });
@@ -407,7 +407,7 @@ export async function handleIndexTool(
           if (!(await isProjectLocked(resolved, operation))) return;
           await new Promise((r) => setTimeout(r, 200));
         }
-        logger.warn("Lock was not released within timeout after SIGTERM, proceeding with remove", {
+        logger.warn("Lock was not released within timeout after SIGTERM", {
           projectPath: resolved,
           operation,
         });
@@ -465,7 +465,7 @@ export async function handleIndexTool(
           logger.info("Sent SIGTERM to cross-process indexing before remove", { pid, projectPath: resolved });
           await waitForLockRelease("index");
         } else {
-          logger.warn("Failed to terminate cross-process indexing, proceeding with remove", { projectPath: resolved });
+          logger.warn("Could not stop cross-process indexing before removal", { projectPath: resolved });
         }
       }
 
@@ -537,6 +537,9 @@ export async function handleIndexTool(
             "All checkpointed progress is preserved — re-run codebase_index to resume.",
           ].join("\n");
         }
+        if (await isProjectLocked(resolved, "index")) {
+          return `Cannot safely stop indexing for ${resolved}: the index lock is still held. Wait for local operations to finish and retry codebase_stop.`;
+        }
       }
 
       return `No indexing operation is currently running for: ${resolved}`;
@@ -560,7 +563,8 @@ export async function handleIndexTool(
         const resolved = path.resolve(projectPath);
         let updateSummary = "";
         try {
-          const result = await updateProjectIndex(resolved, onProgress);
+          const result = await updateProjectIndex(resolved, onProgress, undefined, undefined, true);
+          if (result.skipped) return `Watcher catch-up skipped: ${result.skipped}. Retry codebase_watch start after the operation finishes.`;
           const changed = result.added + result.updated + result.removed;
           if (changed > 0) {
             updateSummary = `\nCaught up ${changed} change(s) since last session: ${result.added} added, ${result.updated} updated, ${result.removed} removed.`;

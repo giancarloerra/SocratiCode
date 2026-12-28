@@ -23,6 +23,7 @@ import type {
 import { logger } from "./logger.js";
 import {
   allNameShardKeys,
+  coordinateProject,
   LEGACY_SYMBOL_GRAPH_GENERATION,
   loadFilePayload,
   loadNameShard,
@@ -377,20 +378,23 @@ export async function getSymbolGraphCache(
   const inFlight = cacheLoadPromises.get(projectId);
   if (inFlight) return inFlight;
 
-  const promise = (async () => {
+  const promise: Promise<SymbolGraphCache | null> = coordinateProject(projectId, async () => {
+    const published = cacheRegistry.get(projectId);
+    if (published) return published;
     const meta = await loadSymbolGraphMeta(projectId);
-    if (!meta) return null;
+    // Standalone removal can invalidate this read while the request is in flight.
+    if (!meta || cacheLoadPromises.get(projectId) !== promise) return null;
     const cache = new SymbolGraphCache(projectId, meta);
     setActiveSymbolGraphGeneration(projectId, meta.generation);
     cacheRegistry.set(projectId, cache);
     return cache;
-  })();
+  });
 
   cacheLoadPromises.set(projectId, promise);
   try {
     return await promise;
   } finally {
-    cacheLoadPromises.delete(projectId);
+    if (cacheLoadPromises.get(projectId) === promise) cacheLoadPromises.delete(projectId);
   }
 }
 
@@ -400,16 +404,18 @@ export function setSymbolGraphCache(cache: SymbolGraphCache): void {
   cacheRegistry.set(cache.projectId, cache);
 }
 
+/** Read the cached generation without loading or creating a collection during removal. */
+export function cachedSymbolGraphGeneration(projectId: string): string | undefined {
+  const cache = cacheRegistry.get(projectId);
+  return cache && (cache.meta.generation ?? LEGACY_SYMBOL_GRAPH_GENERATION);
+}
+
 /** Remove a cached generation only if it is still the registry entry. */
 export function dropSymbolGraphCacheGeneration(
   projectId: string,
   generation?: string,
 ): void {
-  const cached = cacheRegistry.get(projectId);
-  if (
-    cached
-    && (cached.meta.generation ?? LEGACY_SYMBOL_GRAPH_GENERATION) === generation
-  ) {
+  if (generation !== undefined && cachedSymbolGraphGeneration(projectId) === generation) {
     cacheRegistry.delete(projectId);
   }
 }
@@ -417,6 +423,7 @@ export function dropSymbolGraphCacheGeneration(
 /** Remove a project's cache from the registry. */
 export function dropSymbolGraphCache(projectId: string): void {
   cacheRegistry.delete(projectId);
+  cacheLoadPromises.delete(projectId);
 }
 
 /** Reset all caches (testing only). */

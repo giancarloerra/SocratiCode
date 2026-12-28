@@ -43,9 +43,10 @@ async function touchStore(): Promise<null> {
 
 /** The collection-state read, replaceable per test so an update can be told the store is empty. */
 const collectionInfo = vi.fn(async (..._args: unknown[]): Promise<null> => touchStore());
+const symbolCollections = vi.fn(async (): Promise<{ collections: { name: string }[] }> => ({ collections: [] }));
 
 vi.mock("../../src/services/qdrant.js", () => ({
-  getClient: () => ({ getCollections: async () => ({ collections: [] }) }),
+  getClient: () => ({ getCollections: symbolCollections, deleteCollection: storeWrites }),
   getCollectionInfo: (...args: unknown[]) => collectionInfo(...args),
   ensureCollection: (..._args: unknown[]) => touchStore(),
   loadProjectEffectiveProfile: (..._args: unknown[]) => touchStore(),
@@ -59,16 +60,23 @@ vi.mock("../../src/services/qdrant.js", () => ({
   deleteFileChunks: (...args: unknown[]) => storeWrites(...args),
   saveProjectMetadata: (...args: unknown[]) => storeWrites(...args),
   deleteCollection: (...args: unknown[]) => storeWrites(...args),
+  deleteProjectMetadata: (...args: unknown[]) => storeWrites(...args),
+  deleteGraphData: (...args: unknown[]) => storeWrites(...args),
+  deleteContextMetadata: (...args: unknown[]) => storeWrites(...args),
 }));
 
-import { projectIdFromPath } from "../../src/config.js";
-import { indexProject, updateProjectIndex } from "../../src/services/indexer.js";
-import { acquireIdentityLock, holdsIdentityLock, releaseAllLocks, releaseIdentityLock } from "../../src/services/lock.js";
+import {
+  collectionName, contextCollectionName, graphCollectionName, projectIdFromPath,
+  symgraphFileCollectionName, symgraphMetaCollectionName,
+} from "../../src/config.js";
+import { indexProject, removeProjectIndex, updateProjectIndex } from "../../src/services/indexer.js";
+import { acquireIdentityLock, getLockHolderPid, holdsIdentityLock, releaseAllLocks, releaseIdentityLock } from "../../src/services/lock.js";
 import {
   acquireReclamationBarrier,
   isReclamationBarrierHeld,
   resetReclamationBarriers,
 } from "../../src/services/reclamation-barrier.js";
+import { cachedSymbolGraphGeneration, resetSymbolGraphCacheRegistry, SymbolGraphCache, setSymbolGraphCache } from "../../src/services/symbol-graph-cache.js";
 import { startWatching, stopWatching } from "../../src/services/watcher.js";
 
 const LOCK_DIR = path.join(os.tmpdir(), "socraticode-locks");
@@ -83,7 +91,7 @@ beforeEach(() => {
   // An ambient explicit id would replace the pinned one and the lock keys with it.
   vi.stubEnv("SOCRATICODE_PROJECT_ID", undefined);
   onStoreTouch = null;
-  storeWrites.mockClear();
+  storeWrites.mockReset();
   collectionInfo.mockClear();
   vi.mocked(lockfile.lock).mockClear();
   resetReclamationBarriers();
@@ -97,11 +105,222 @@ afterEach(async () => {
   await stopWatching(project).catch(() => {});
   await releaseAllLocks();
   resetReclamationBarriers();
+  resetSymbolGraphCacheRegistry();
   vi.unstubAllEnvs();
   fs.rmSync(project, { recursive: true, force: true });
   for (const operation of ["prune", "index", "watch", "graph", "context"]) {
     fs.rmSync(path.join(LOCK_DIR, `${identity}-${operation}`), { force: true });
   }
+});
+
+describe("direct index removal", () => {
+  it("keeps the gate closed through cleanup without releasing a successor's index lock", async () => {
+    const lose: Array<() => void> = [];
+    for (const operation of ["prune", "index"]) {
+      vi.mocked(lockfile.lock).mockImplementationOnce(async (file, options) => {
+        expect(file.endsWith(`-${operation}`)).toBe(true);
+        lose.push(() => options?.onCompromised?.(new Error("lost lock")));
+        return async () => {};
+      });
+    }
+    const barrier = await acquireReclamationBarrier(identity);
+    if (!barrier) throw new Error("Expected to acquire the barrier");
+    for (const compromise of lose) compromise();
+    // A writer that passed its preflight before acquisition can now take the lost lock.
+    expect(await acquireIdentityLock(identity, "index", undefined, identity, false)).toBe(true);
+    const releasing = barrier.release();
+    const blocked = isReclamationBarrierHeld(identity);
+    await releasing;
+    expect(blocked).toBe(true);
+    expect(isReclamationBarrierHeld(identity)).toBe(false);
+    expect(lockFilesHeld()).toEqual(["index"]);
+  });
+
+  it("drains an active removal on shutdown and refuses new deletions", async () => {
+    // Shutdown is permanent for that server, so use a fresh module instance.
+    vi.resetModules();
+    const indexer = await import("../../src/services/indexer.js");
+    let finish!: () => void;
+    const blocked = new Promise<void>((resolve) => { finish = resolve; });
+    storeWrites.mockReturnValueOnce(blocked);
+    const removal = indexer.removeProjectIndex(project);
+    await vi.waitFor(() => expect(storeWrites).toHaveBeenCalledOnce());
+    const drained = vi.fn();
+    const shutdown = indexer.drainProjectRemovals().then(drained);
+    try {
+      await expect(indexer.removeProjectIndex(project)).rejects.toThrow("shutting down");
+      expect(drained).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await Promise.all([removal, shutdown]);
+    }
+    expect(drained).toHaveBeenCalledOnce();
+  });
+
+  it("releases the acquired lock if it cannot clear the previous PID", async () => {
+    const file = path.join(LOCK_DIR, `${identity}-index`);
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+    await releaseIdentityLock(identity, "index");
+    const write = fs.writeFileSync;
+    const fail = vi.spyOn(fs, "writeFileSync").mockImplementation((target, data, options) => {
+      if (target === file) throw new Error("PID file is read-only");
+      return write(target, data, options);
+    });
+    try {
+      expect(await acquireReclamationBarrier(identity)).toBeNull();
+    } finally {
+      fail.mockRestore();
+    }
+    expect(lockFilesHeld()).toEqual([]);
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+  });
+
+  it("never erases a successor's PID on normal release or shutdown", async () => {
+    // A successor can reclaim a stale lock before the old holder's next heartbeat.
+    for (const operation of ["index", "watch"]) {
+      expect(await acquireIdentityLock(identity, operation)).toBe(true);
+      fs.writeFileSync(path.join(LOCK_DIR, `${identity}-${operation}`), "12345\n");
+    }
+    await releaseIdentityLock(identity, "index");
+    await releaseAllLocks();
+    for (const operation of ["index", "watch"]) {
+      expect(fs.readFileSync(path.join(LOCK_DIR, `${identity}-${operation}`), "utf8").trim()).toBe("12345");
+      expect(await getLockHolderPid(project, operation)).toBeNull();
+    }
+  });
+
+  it("does not expose a deletion as an indexer or watcher to older clients", async () => {
+    for (const operation of ["index", "watch"]) {
+      expect(await acquireIdentityLock(identity, operation)).toBe(true);
+      await releaseIdentityLock(identity, operation);
+    }
+    const barrier = await acquireReclamationBarrier(identity);
+    expect(barrier).not.toBeNull();
+    try {
+      for (const operation of ["index", "watch"]) {
+        expect(holdsIdentityLock(identity, operation)).toBe(true);
+        expect(fs.readFileSync(path.join(LOCK_DIR, `${identity}-${operation}`), "utf8").trim()).toBe("");
+      }
+    } finally {
+      await barrier?.release();
+    }
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+    expect(fs.readFileSync(path.join(LOCK_DIR, `${identity}-index`), "utf8").trim()).toBe(String(process.pid));
+  });
+
+  it("leaves the collection and checkpoint alone when the writer has not stopped", async () => {
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+    await expect(removeProjectIndex(project)).rejects.toThrow(/writer lock/);
+    expect(storeWrites).not.toHaveBeenCalled();
+    expect(lockFilesHeld()).toEqual(["index"]);
+  });
+
+  it("removes only the locked identity if the checkout changes during deletion", async () => {
+    storeWrites.mockImplementationOnce(() => vi.stubEnv("SOCRATICODE_PROJECT_ID", "another-project"));
+    await removeProjectIndex(project);
+    expect(storeWrites.mock.calls.map(([name]) => name)).toEqual([
+      collectionName(identity), collectionName(identity), graphCollectionName(identity),
+      contextCollectionName(identity), contextCollectionName(identity),
+    ]);
+    expect(lockFilesHeld()).toEqual([]);
+  });
+
+  it("stops inside the symbol graph, including a closed-socket retry, on loss of the lock", async () => {
+    const first = symgraphMetaCollectionName(identity);
+    symbolCollections.mockResolvedValueOnce({ collections: [{ name: first }, { name: symgraphFileCollectionName(identity) }] });
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementation((name) => {
+        if (name === first) {
+          options?.onCompromised?.(new Error("lost lock"));
+          throw Object.assign(new Error("connection closed"), { code: "ECONNRESET" });
+        }
+      });
+      return async () => {};
+    });
+    await expect(removeProjectIndex(project)).rejects.toThrow(/lock.*lost/);
+    expect(storeWrites.mock.calls.map(([name]) => name)).toEqual([
+      collectionName(identity), collectionName(identity), graphCollectionName(identity), first,
+    ]);
+  });
+
+  it("keeps the request failure and recovery guidance when removal loses its lock", async () => {
+    const failure = new Error("metadata delete failed");
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementationOnce(() => {}).mockImplementationOnce(() => {
+        options?.onCompromised?.(new Error("lost lock"));
+        throw failure;
+      });
+      return async () => {};
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toMatchObject({
+      projectId: identity,
+      cause: failure,
+      message: expect.stringMatching(/lock lost.*do not retry automatically.*metadata delete failed/i),
+    });
+    expect(storeWrites).toHaveBeenCalledTimes(2);
+    expect(lockFilesHeld()).toEqual([]);
+  });
+
+  it.each([
+    { generation: "original", replace: false },
+    { generation: undefined, replace: false },
+    { generation: "original", replace: true },
+  ])("retires only the interrupted symbol graph ($generation, replacement: $replace)", async ({ generation, replace }) => {
+    const meta = {
+      projectId: identity, generation, schemaVersion: generation ? 2 as const : 1 as const, builtAt: 1,
+      symbolCount: 1, edgeCount: 0, fileCount: 1, unresolvedEdgePct: 0,
+    };
+    setSymbolGraphCache(new SymbolGraphCache(identity, meta));
+    expect(cachedSymbolGraphGeneration(identity)).toBeDefined();
+    const first = symgraphMetaCollectionName(identity);
+    symbolCollections.mockResolvedValueOnce({ collections: [{ name: first }, { name: symgraphFileCollectionName(identity) }] });
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementation((name) => {
+        if (name !== first) return;
+        options?.onCompromised?.(new Error("lost lock"));
+        if (replace) setSymbolGraphCache(new SymbolGraphCache(identity, { ...meta, generation: "replacement" }));
+      });
+      return async () => {};
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toThrow(/lock lost/);
+    expect(cachedSymbolGraphGeneration(identity)).toBe(replace ? "replacement" : undefined);
+    expect(storeWrites).toHaveBeenCalledTimes(4);
+  });
+
+  it("keeps new writers out during deletion and releases the locks on failure", async () => {
+    storeWrites.mockImplementationOnce(async () => {
+      expect(isReclamationBarrierHeld(identity)).toBe(true);
+      expect(await acquireIdentityLock(identity, "index", undefined, identity, false)).toBe(false);
+      throw new Error("delete failed");
+    });
+
+    await expect(removeProjectIndex(project)).rejects.toThrow("delete failed");
+    expect(isReclamationBarrierHeld(identity)).toBe(false);
+    expect(lockFilesHeld()).toEqual([]);
+    expect(await acquireIdentityLock(identity, "index")).toBe(true);
+  });
+
+  it("stops before deleting the checkpoint if the lock is lost during collection removal", async () => {
+    vi.mocked(lockfile.lock).mockImplementationOnce(async (_file, options) => {
+      storeWrites.mockImplementationOnce(() => {
+        vi.stubEnv("SOCRATICODE_PROJECT_ID", "another-project");
+        options?.onCompromised?.(new Error("lost lock"));
+      });
+      return async () => {};
+    });
+
+    const removal = removeProjectIndex(project);
+    await expect(removal).rejects.toThrow(/lock.*lost/);
+    await expect(removal).rejects.toThrow(identity);
+    await expect(removal).rejects.toThrow(/do not retry automatically/i);
+    await expect(removal).rejects.toThrow(/prune without apply.*checkpoint.*original project ID.*codebase_remove/i);
+    await expect(removal).rejects.toThrow(/confirm.*rebuilt/i);
+    expect(storeWrites).toHaveBeenCalledOnce();
+    expect(isReclamationBarrierHeld(identity)).toBe(false);
+    expect(lockFilesHeld()).toEqual([]);
+  });
 });
 
 describe("reclamation holds the writer's lock before the writer asks", () => {
@@ -139,6 +358,8 @@ describe("reclamation holds the writer's lock before the writer asks", () => {
     const result = await updateProjectIndex(project);
 
     expect(result).toEqual({ added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false });
+    const reported = await updateProjectIndex(project, undefined, undefined, undefined, true);
+    expect(reported.skipped).toContain("Another process is already indexing");
     expect(storeWrites).not.toHaveBeenCalled();
     expect(holdsIdentityLock(identity, "index")).toBe(true);
     await releaseIdentityLock(identity, "index");

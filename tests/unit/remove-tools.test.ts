@@ -303,6 +303,24 @@ describe("manual indexing mode", () => {
     expect(mockGetExistingGraph).not.toHaveBeenCalled();
   });
 
+  it.each(["codebase_update", "codebase_watch"])("%s reports a blocked catch-up without starting a watcher", async (name) => {
+    const skipped = "Refusing to index: project is being reclaimed";
+    const refusal = { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, skipped };
+    mockUpdateProjectIndex.mockResolvedValueOnce(refusal);
+    const result = await handleIndexTool(name, { projectPath: TEST_PATH, action: "start" });
+    expect(mockUpdateProjectIndex).toHaveBeenCalledWith(TEST_PATH, expect.any(Function), undefined, undefined, true);
+    expect(result).toContain(skipped);
+    expect(result).not.toMatch(/Updated project index|already up to date|Started watching/);
+    expect(mockStartWatchingAutomatically).not.toHaveBeenCalled();
+    expect(mockStartWatching).not.toHaveBeenCalled();
+  });
+
+  it("still starts the watcher after a successful catch-up with no changes", async () => {
+    const result = await handleIndexTool("codebase_watch", { projectPath: TEST_PATH, action: "start" });
+    expect(result).toContain("Index is already up to date.");
+    expect(mockStartWatching).toHaveBeenCalledWith(TEST_PATH);
+  });
+
   it("preserves post-update automatic watcher startup in the default mode", async () => {
     const result = await handleIndexTool("codebase_update", {
       projectPath: TEST_PATH,
@@ -323,6 +341,26 @@ describe("manual indexing mode", () => {
       expect(mockStartWatchingAutomatically).toHaveBeenCalledWith(TEST_PATH);
     });
     expect(mockStartWatching).not.toHaveBeenCalled();
+  });
+});
+
+describe("codebase_stop during removal", () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it("does not report idle when an index lock is still held without a safe signal target", async () => {
+    mockIsProjectLocked.mockResolvedValue(true);
+    mockTerminateLockHolder.mockResolvedValue({ terminated: false, pid: null });
+    const result = await handleIndexTool("codebase_stop", { projectPath: TEST_PATH });
+    expect(result).toContain("index lock is still held");
+    expect(result).toContain("retry codebase_stop");
+  });
+
+  it("still reports idle when the lock has been released", async () => {
+    mockIsProjectLocked.mockResolvedValueOnce(true).mockResolvedValue(false);
+    const result = await handleIndexTool("codebase_stop", { projectPath: TEST_PATH });
+    expect(result).toContain("No indexing operation is currently running");
   });
 });
 

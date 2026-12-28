@@ -47,9 +47,11 @@ import { createIgnoreFilter } from "./ignore.js";
 import { logger } from "./logger.js";
 import { gdscriptParserAvailable, setGdscriptParserAvailable } from "./parser-availability.js";
 import { deleteGraphData, describeQdrantError, getGraphMetadata, loadGraphData, loadGraphInputs, saveGraphData } from "./qdrant.js";
-import { assertNoReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
+import { assertNoReclamationBarrier, type ReclamationBarrier, withWriterLock } from "./reclamation-barrier.js";
 import {
+  cachedSymbolGraphGeneration,
   dropSymbolGraphCache,
+  dropSymbolGraphCacheGeneration,
   SymbolGraphCache,
   setSymbolGraphCache,
 } from "./symbol-graph-cache.js";
@@ -677,14 +679,28 @@ export async function awaitGraphBuild(projectPath: string): Promise<void> {
 }
 
 /** Remove a persisted code graph from Qdrant and clear cache */
-export async function removeGraph(projectPath: string): Promise<void> {
+export async function removeGraph(projectPath: string, barrier?: ReclamationBarrier): Promise<void> {
   const resolved = path.resolve(projectPath);
   graphCache.delete(resolved);
-  const projectId = projectIdFromPath(resolved);
+  const projectId = barrier?.projectId ?? projectIdFromPath(resolved);
   const graphCollName = graphCollectionName(projectId);
-  await deleteGraphData(graphCollName);
-  await deleteSymbolGraphData(projectId);
-  dropSymbolGraphCache(projectId);
+  await deleteGraphData(graphCollName, barrier);
+  const removeSymbols = async () => {
+    barrier?.assertHeld();
+    const generation = cachedSymbolGraphGeneration(projectId);
+    try {
+      await deleteSymbolGraphData(projectId, barrier);
+      barrier?.assertHeld();
+    } catch (err) {
+      // A replacement may already have published a new graph after lock loss.
+      if (barrier?.isCompromised()) dropSymbolGraphCacheGeneration(projectId, generation);
+      throw err;
+    }
+    dropSymbolGraphCache(projectId);
+  };
+  // Standalone removal must not queue behind a rebuild that started during deletion.
+  if (barrier) await coordinateProject(projectId, removeSymbols);
+  else await removeSymbols();
   logger.info("Removed code graph", { projectPath: resolved });
 }
 

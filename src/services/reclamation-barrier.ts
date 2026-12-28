@@ -17,8 +17,10 @@ export class ReclamationBarrierError extends Error {
   constructor(
     readonly projectId: string,
     detail: string,
+    cause?: unknown,
   ) {
-    super(`Project ${projectId} is being reclaimed: ${detail}`);
+    const reason = cause === undefined ? "" : ` Request failed: ${cause instanceof Error ? cause.message : String(cause)}`;
+    super(`Project ${projectId} is being reclaimed: ${detail}${reason}`, cause === undefined ? undefined : { cause });
     this.name = "ReclamationBarrierError";
   }
 }
@@ -50,6 +52,8 @@ export async function withWriterLock<T>(projectId: string, operation: WriterOper
 }
 
 export interface ReclamationBarrier {
+  readonly projectId: string;
+  assertHeld(cause?: unknown): void;
   /** True once proper-lockfile reported any barrier lock lost; the delete must not proceed. */
   isCompromised(): boolean;
   release(): Promise<void>;
@@ -64,11 +68,15 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
   heldBarriers.add(projectId);
 
   let compromised = false;
-  const acquired: string[] = [];
+  const acquired = new Set<string>();
   const undo = async () => {
-    heldBarriers.delete(projectId);
-    for (const operation of [...acquired].reverse()) {
-      await releaseIdentityLock(projectId, operation);
+    try {
+      for (const operation of [...operations].reverse()) {
+        // Ownership can change while an earlier release is in flight.
+        if (acquired.delete(operation)) await releaseIdentityLock(projectId, operation);
+      }
+    } finally {
+      heldBarriers.delete(projectId);
     }
   };
 
@@ -81,10 +89,13 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
         operation,
         (err) => {
           compromised = true;
+          acquired.delete(operation);
           logger.warn("Reclamation barrier lock compromised", { projectId, operation, error: err.message });
         },
         projectId,
         false,
+        // Older clients signal the PID in an index or watch lock without checking for reclamation.
+        operation !== "index" && operation !== "watch",
       );
     } catch (err) {
       logger.warn("Reclamation barrier lock acquisition threw", {
@@ -97,10 +108,21 @@ export async function acquireReclamationBarrier(projectId: string): Promise<Recl
       await undo();
       return null;
     }
-    acquired.push(operation);
+    acquired.add(operation);
   }
 
   return {
+    projectId,
+    assertHeld(cause) {
+      if (compromised) {
+        throw new ReclamationBarrierError(projectId, [
+          "removal lock lost. Removal may be incomplete. Do not retry automatically.",
+          "Run codebase_prune without apply to inspect what remains for this project ID.",
+          "Prune refuses an in-progress checkpoint. Verify the original project ID on the selected checkout and get fresh confirmation before requesting codebase_remove again.",
+          "The branch may have changed or the index may have been rebuilt.",
+        ].join(" "), cause);
+      }
+    },
     isCompromised: () => compromised,
     release: undo,
   };

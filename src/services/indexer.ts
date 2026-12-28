@@ -71,7 +71,7 @@ import {
   saveProjectMetadata,
   upsertPreEmbeddedChunks,
 } from "./qdrant.js";
-import { assertNoReclamationBarrier } from "./reclamation-barrier.js";
+import { acquireReclamationBarrier, assertNoReclamationBarrier, ReclamationBarrierError } from "./reclamation-barrier.js";
 
 export const FILE_SCAN_BATCH = 50; // Number of files to scan/chunk in parallel (I/O only, no network)
 
@@ -1416,6 +1416,7 @@ export async function indexProject(
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
+  reportSkipped = false,
 ): Promise<{ filesIndexed: number; chunksCreated: number; cancelled: boolean; skipped?: string }> {
   // Register dynamic AST grammars for AST-aware chunking
   ensureDynamicLanguages();
@@ -1426,7 +1427,7 @@ export async function indexProject(
   const reclaimed = await reclamationRefusal(resolvedPath, projectId);
   if (reclaimed) {
     onProgress?.(reclaimed);
-    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: reclaimed } : {}) };
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target || reportSkipped ? { skipped: reclaimed } : {}) };
   }
 
   // Cross-process lock, taken non-reentrantly: a lock this process already
@@ -1442,7 +1443,7 @@ export async function indexProject(
     const msg = "Another process is already indexing this project, skipping";
     logger.info(msg, { projectPath: resolvedPath });
     onProgress?.(msg);
-    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
+    return { filesIndexed: 0, chunksCreated: 0, cancelled: false, ...(target || reportSkipped ? { skipped: msg } : {}) };
   }
   const signal = beginIndexCancellation(resolvedPath);
   try {
@@ -1945,6 +1946,8 @@ export async function updateProjectIndex(
   onProgress?: (message: string) => void,
   extraExtensions?: Set<string>,
   target?: GitRefreshTarget,
+  // Tool responses need the reason. Preserve the zero-count result for existing callers.
+  reportSkipped = false,
 ): Promise<{ added: number; updated: number; removed: number; chunksCreated: number; cancelled: boolean; skipped?: string }> {
   ensureDynamicLanguages();
 
@@ -1954,7 +1957,7 @@ export async function updateProjectIndex(
   const reclaimed = await reclamationRefusal(resolvedPath, projectId);
   if (reclaimed) {
     onProgress?.(reclaimed);
-    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: reclaimed } : {}) };
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target || reportSkipped ? { skipped: reclaimed } : {}) };
   }
 
   // Cross-process lock, taken non-reentrantly; the full-index fallback below
@@ -1970,7 +1973,7 @@ export async function updateProjectIndex(
     const msg = "Another process is already indexing this project, skipping";
     logger.info(msg, { projectPath: resolvedPath });
     onProgress?.(msg);
-    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target ? { skipped: msg } : {}) };
+    return { added: 0, updated: 0, removed: 0, chunksCreated: 0, cancelled: false, ...(target || reportSkipped ? { skipped: msg } : {}) };
   }
 
   const signal = beginIndexCancellation(resolvedPath);
@@ -2515,18 +2518,58 @@ export async function updateProjectIndex(
   }
 }
 
-/** Remove an entire project index */
+const activeRemovals = new Set<Promise<void>>();
+let removalsStopped = false;
+
+/** Shutdown must not release the barrier while a delete is still in flight. */
+export async function drainProjectRemovals(): Promise<void> {
+  removalsStopped = true;
+  // The original callers receive any errors. Shutdown needs to wait for every finally block.
+  await Promise.allSettled(activeRemovals);
+}
+
+/** Remove an entire project index. */
 export async function removeProjectIndex(projectPath: string): Promise<void> {
+  if (removalsStopped) throw new Error("Cannot remove an index while the server is shutting down.");
+  const removal = removeUnderBarrier(projectPath);
+  activeRemovals.add(removal);
+  try {
+    await removal;
+  } finally {
+    activeRemovals.delete(removal);
+  }
+}
+
+async function removeUnderBarrier(projectPath: string): Promise<void> {
   const resolvedPath = path.resolve(projectPath);
   const projectId = projectIdFromPath(resolvedPath);
   const collection = collectionName(projectId);
-  await deleteCollection(collection);
-  await deleteProjectMetadata(collection);
-  // Also remove the code graph
-  await removeGraph(resolvedPath);
-  // Also remove context artifacts (if any)
-  await removeAllArtifacts(resolvedPath);
-  invalidateProjectHashesForIdentity(projectId);
+  // A writer can outlive the stop timeout or start between the last check and deletion.
+  const barrier = await acquireReclamationBarrier(projectId);
+  if (!barrier) {
+    throw new ReclamationBarrierError(projectId, [
+      "cannot remove index without all local writer locks. Wait for local operations to finish and confirm the current target before requesting removal again.",
+      "Refresh may have stopped. If keeping the index, run codebase_update and check its result and codebase_status.",
+    ].join(" "));
+  }
+  try {
+    barrier.assertHeld();
+    await deleteCollection(collection);
+    barrier.assertHeld();
+    await deleteProjectMetadata(collection, barrier);
+    barrier.assertHeld();
+    await removeGraph(resolvedPath, barrier);
+    barrier.assertHeld();
+    await removeAllArtifacts(resolvedPath, barrier);
+    barrier.assertHeld();
+    invalidateProjectHashesForIdentity(projectId);
+  } catch (err) {
+    // A failed delete can skip the next ownership check.
+    if (!(err instanceof ReclamationBarrierError)) barrier.assertHeld(err);
+    throw err;
+  } finally {
+    await barrier.release();
+  }
 }
 
 /** Forget the loaded file hashes of an identity whose collection is gone. */
