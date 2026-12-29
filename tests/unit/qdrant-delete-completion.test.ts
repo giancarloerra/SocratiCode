@@ -13,6 +13,7 @@ vi.mock("@qdrant/js-client-rest", () => ({
     deleteCollection = deleteCollection;
     getCollections = getCollections;
     getCollection = getCollection;
+    async createPayloadIndex() { return { status: "completed" }; }
     async setPayload() { return { status: "completed" }; }
   },
 }));
@@ -20,7 +21,51 @@ vi.mock("../../src/services/logger.js", () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { deleteFileChunks, type ProjectReclamationEntry, pruneSupersededFileChunks, removeProjectReclamationEntry } from "../../src/services/qdrant.js";
+import { symgraphMetaCollectionName } from "../../src/config.js";
+import {
+  deleteCollection as deleteCodeCollection, deleteContextMetadata, deleteFileChunks, deleteGraphData, deleteProjectMetadata,
+  type ProjectReclamationEntry, pruneSupersededFileChunks, removeProjectReclamationEntry,
+} from "../../src/services/qdrant.js";
+import { deleteSymbolGraphData } from "../../src/services/symbol-graph-store.js";
+
+describe("direct index removal", () => {
+  const lock = { projectId: "one", assertHeld: vi.fn(), isCompromised: () => false, release: async () => {} };
+  const failure = Object.assign(new Error("Service unavailable"), { status: 503 });
+  beforeEach(() => {
+    getCollections.mockReset().mockResolvedValue({ collections: [{ name: symgraphMetaCollectionName("one") }, { name: "socraticode_metadata" }] });
+    deleteCollection.mockReset().mockResolvedValue(true);
+    deletePoints.mockReset().mockResolvedValue({ status: "completed" });
+  });
+
+  it.each([deleteCodeCollection, deleteSymbolGraphData])("propagates $name errors only for direct removal", async remove => {
+    deleteCollection.mockRejectedValue(failure);
+    await expect(remove("one", lock)).rejects.toMatchObject({ cause: failure });
+    await expect(remove("one")).resolves.toBeUndefined();
+  });
+
+  it.each([deleteProjectMetadata, deleteGraphData, deleteContextMetadata])("waits for $name and reports a failed deletion", async remove => {
+    deletePoints.mockRejectedValueOnce(failure);
+    await expect(remove("one", lock)).rejects.toMatchObject({ cause: failure });
+    await remove("one", lock);
+    expect(deletePoints).toHaveBeenLastCalledWith("socraticode_metadata", expect.objectContaining({ wait: true }));
+    deletePoints.mockRejectedValueOnce(failure);
+    await expect(remove("one")).resolves.toBeUndefined();
+    expect(deletePoints).toHaveBeenCalledTimes(3);
+    expect(deletePoints.mock.calls.at(-1)?.[1]).not.toHaveProperty("wait");
+  });
+
+  it("accepts already absent collections but rejects a pending metadata delete", async () => {
+    deleteCollection.mockResolvedValueOnce(false);
+    await deleteCodeCollection("one", lock);
+    deletePoints.mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
+    await expect(deleteProjectMetadata("one", lock)).rejects.toThrow(/404/);
+    getCollections.mockResolvedValue({ collections: [] });
+    deletePoints.mockRejectedValueOnce(Object.assign(new Error("Not Found"), { status: 404 }));
+    await deleteProjectMetadata("one", lock);
+    deletePoints.mockResolvedValueOnce({ status: "wait_timeout" });
+    await expect(deleteProjectMetadata("one", lock)).rejects.toThrow(/wait_timeout/);
+  });
+});
 
 describe("file deletion completion", () => {
   beforeEach(() => {

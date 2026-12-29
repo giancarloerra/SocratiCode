@@ -62,6 +62,7 @@ Remove a project's entire index from the vector database.
 - Do not repeat an interrupted removal automatically. Use `codebase_prune` without `apply` to inspect the original project ID. Prune refuses to delete an in-progress checkpoint. Before requesting `codebase_remove` again, reselect the original checkout, verify its ID and get fresh confirmation. If you cannot verify the target, stop. The same path can select another branch, and the same ID can refer to a rebuilt index.
 - After an interruption, indexed context may still be searchable even if the code index is gone. Check the context collection in the prune inventory before treating removal as complete.
 - If removal is refused, refresh may already have stopped. To keep the index, wait for local operations to finish and run `codebase_update`. If its result or progress says the update was skipped, retry after the lock is released. Check `codebase_status` after a successful update. In manual mode, restart a previously running watcher with `codebase_watch` and `action: "start"`.
+- An already absent index counts as removed. A storage error can leave a partial index. Check the error and inspect the inventory with `codebase_prune` without `apply` before trying again.
 - For a shared index, stop writes on the other hosts before removal. Locks apply only on the current host.
 
 ---

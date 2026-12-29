@@ -692,8 +692,8 @@ export async function removeGraph(projectPath: string, barrier?: ReclamationBarr
       await deleteSymbolGraphData(projectId, barrier);
       barrier?.assertHeld();
     } catch (err) {
-      // A replacement may already have published a new graph after lock loss.
-      if (barrier?.isCompromised()) dropSymbolGraphCacheGeneration(projectId, generation);
+      // A failed direct removal may already have deleted part of the graph.
+      if (barrier) dropSymbolGraphCacheGeneration(projectId, generation);
       throw err;
     }
     dropSymbolGraphCache(projectId);

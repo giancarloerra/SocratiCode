@@ -973,7 +973,7 @@ export async function removeAllArtifacts(projectPath: string, barrier?: Reclamat
   const projectId = barrier?.projectId ?? projectIdFromPath(resolvedProject);
   const collection = contextCollectionName(projectId);
 
-  await deleteCollection(collection);
+  await deleteCollection(collection, barrier);
   barrier?.assertHeld();
   await deleteContextMetadata(collection, barrier);
 
