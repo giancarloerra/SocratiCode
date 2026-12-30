@@ -57,6 +57,11 @@ vi.mock("../../src/services/qdrant.js", () => ({
   loadContextIndexMetadata: vi.fn(async () => null),
   upsertChunks: (...args: unknown[]) => storeWrites(...args),
   upsertPreEmbeddedChunks: (...args: unknown[]) => storeWrites(...args),
+  getProjectReclamationInventory: async () => ({
+    entries: [{ identity, confirmationToken: "token", projectPath: project, resourceCollections: [], metadataRecords: [], manualInspectionReasons: [] }],
+    unrecognisedMetadata: [], unattributedCollections: [],
+  }),
+  removeProjectReclamationEntry: () => storeWrites(),
   deleteFileChunks: (...args: unknown[]) => storeWrites(...args),
   saveProjectMetadata: (...args: unknown[]) => storeWrites(...args),
   deleteCollection: (...args: unknown[]) => storeWrites(...args),
@@ -155,6 +160,37 @@ describe("direct index removal", () => {
       await Promise.all([removal, shutdown]);
     }
     expect(drained).toHaveBeenCalledOnce();
+  });
+
+  it.each(["success", "failure"])("keeps locks until manual prune settles during shutdown (%s)", async outcome => {
+    vi.resetModules();
+    const { handleIndexTool } = await import("../../src/tools/index-tools.js");
+    const { gracefulShutdown } = await import("../../src/services/startup.js");
+    const args = { apply: true, identity, confirmationToken: "token", acknowledgeNoRemoteWriters: true };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    storeWrites.mockImplementationOnce(async () => {
+      await pending;
+      if (outcome === "failure") throw new Error("delete failed");
+      return [];
+    });
+    const removal = handleIndexTool("codebase_prune", args);
+    const expected = outcome === "failure"
+      ? expect(removal).rejects.toThrow("delete failed")
+      : expect(removal).resolves.toContain(identity);
+    await vi.waitFor(() => expect(storeWrites).toHaveBeenCalledOnce());
+    const stopped = vi.fn();
+    const shutdown = gracefulShutdown("SIGTERM").then(stopped);
+    try {
+      await expect(handleIndexTool("codebase_prune", args)).rejects.toThrow(/shutting down/);
+      expect(await handleIndexTool("codebase_prune", {})).toContain(identity);
+      expect(await acquireIdentityLock(identity, "index", undefined, identity, false)).toBe(false);
+      expect(stopped).not.toHaveBeenCalled();
+    } finally {
+      finish();
+      await Promise.all([shutdown, expected]);
+    }
+    expect(await acquireIdentityLock(identity, "index", undefined, identity, false)).toBe(true);
   });
 
   it("releases the acquired lock if it cannot clear the previous PID", async () => {

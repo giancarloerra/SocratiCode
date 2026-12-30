@@ -388,6 +388,7 @@ export async function awaitActiveIndexing(timeoutMs = 60_000): Promise<void> {
 export async function gracefulShutdown(signal: string, closeServer?: () => Promise<void>): Promise<void> {
   logger.info(`Received ${signal}, shutting down gracefully...`);
 
+  const removals = drainProjectRemovals();
   stopAllGitRefreshes();
   await stopAutomaticCleanup();
 
@@ -398,7 +399,7 @@ export async function gracefulShutdown(signal: string, closeServer?: () => Promi
 
   await awaitActiveIndexing();
   await stopAllWatchers();
-  await drainProjectRemovals();
+  await removals;
   await releaseAllLocks();
 
   logger.info("Graceful shutdown complete");

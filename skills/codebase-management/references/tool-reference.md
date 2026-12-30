@@ -82,6 +82,7 @@ Inventory every stored project identity, and delete one only on an explicit, con
 
 **Key behaviours:**
 - **Report-only by default**; no candidate set is derived from path state, and there is no blanket apply
+- During shutdown, new deletions are refused. Active deletions keep their locks until they finish or fail. The inventory remains read-only.
 - Path absence on this host is an observation, not proof of abandonment (shared stores)
 - The token covers every collection and every metadata record; any change refuses the apply
 - Refused while the identity is indexed, watched, graph-built or context-indexed here, while another local process holds any of its `index`/`watch`/`graph`/`context` locks, when a lock cannot be inspected, when a record reports indexing in progress, or when a barrier lock is lost before the delete
